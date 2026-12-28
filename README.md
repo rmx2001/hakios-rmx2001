@@ -14,6 +14,8 @@
 
 *Boots directly to the iOS 16.5 SpringBoard home screen on real hardware — zero wipe, zero repartitioning, with an interactive Android / iOS / Recovery / Fastboot boot selector.*
 
+**[⬇ Download Latest Release (`v0.1.0-alpha`)](https://github.com/itzlalpekhlua/hakios-rmx2001/releases/latest)** — flash `DualCore-v21-RMX2001-AnyKernel.zip` in TWRP on **any** RMX2001 ROM/kernel (keeps your own Android kernel, ramdisk, and dtb!).
+
 </div>
 
 ---
