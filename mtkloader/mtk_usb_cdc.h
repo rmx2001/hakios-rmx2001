@@ -108,9 +108,11 @@ struct cdc_state {
 	uint16_t last_req;          /* (bmReq << 8) | bReq */
 	uint16_t last_wval;
 	uint32_t ep0_wait_setaddr;
-	/* Pending EP0 IN multi-packet transfer */
+	/* Pending EP0 IN multi-packet transfer (MTU3D requires TXPKTRDY first, then DATAEND after clear) */
 	const uint8_t *ep0_buf;
 	uint32_t ep0_len;
+	int ep0_need_dataend;
+	int ep0_in_active;
 };
 
 static struct cdc_state g_cdc;
@@ -153,24 +155,28 @@ static const uint8_t cdc_str1[] = { 18, 0x03, 'D',0,'u',0,'a',0,'l',0,'C',0,'o',
 static const uint8_t cdc_str2[] = { 30, 0x03, 'R',0,'M',0,'X',0,'2',0,'0',0,'0',0,'1',0,' ',0,'S',0,'e',0,'r',0,'i',0,'a',0,'l',0 };
 static const uint8_t cdc_str3[] = { 16, 0x03, 'D',0,'C',0,'-',0,'0',0,'0',0,'0',0,'1',0 };
 
-/* ---- FIFO helpers (strictly aligned word accesses) ---- */
+/* ---- FIFO helpers (exact access width matters: MU3D counts bytes per store width!) ---- */
 static inline void cdc_fifo_write(uint32_t ep, const uint8_t *buf, uint32_t len)
 {
+	uint64_t addr = U3_FIFO(ep);
 	uint32_t i = 0;
-	while (i + 4u <= len) {
+	while (len - i >= 4u) {
 		uint32_t w = (uint32_t)buf[i] |
 		             ((uint32_t)buf[i + 1u] << 8) |
 		             ((uint32_t)buf[i + 2u] << 16) |
 		             ((uint32_t)buf[i + 3u] << 24);
-		wr32(U3_FIFO(ep), w);
+		*(volatile uint32_t *)addr = w;
 		i += 4u;
 	}
-	if (i < len) {
-		uint32_t w = 0;
-		for (uint32_t k = 0; i + k < len; k++) {
-			w |= (uint32_t)buf[i + k] << (k * 8u);
-		}
-		wr32(U3_FIFO(ep), w);
+	uint32_t rem = len - i;
+	if (rem >= 2u) {
+		uint16_t h = (uint16_t)buf[i] | ((uint16_t)buf[i + 1u] << 8);
+		*(volatile uint16_t *)addr = h;
+		i += 2u;
+		rem -= 2u;
+	}
+	if (rem == 1u) {
+		*(volatile uint8_t *)addr = buf[i];
 	}
 }
 
@@ -201,11 +207,10 @@ static inline void cdc_ep0_send_next(void)
 		g_cdc.ep0_buf += chunk;
 		g_cdc.ep0_len -= chunk;
 	}
-	if (g_cdc.ep0_len == 0u) {
-		cdc_ep0_write_csr(U3_EP0_TXPKTRDY | U3_EP0_DATAEND);
-	} else {
-		cdc_ep0_write_csr(U3_EP0_TXPKTRDY);
-	}
+	/* MTU3D rule (musb_gadget_ep0.c): write FIFO + TXPKTRDY first; send DATAEND only AFTER TXPKTRDY clears */
+	g_cdc.ep0_need_dataend = (g_cdc.ep0_len == 0u) ? 1 : 0;
+	g_cdc.ep0_in_active = 1;
+	cdc_ep0_write_csr(U3_EP0_TXPKTRDY);
 }
 
 static inline void cdc_ep0_stall(void)
@@ -433,7 +438,8 @@ static inline void usb_cdc_init(void)
 		dbg_delay_us(10);
 	}
 
-	/* Force U2 device selection */
+	/* Force U2 device selection + clear MISC_CTRL */
+	wr32(U3_DEV_BASE + 0xc84u, 0u);
 	wr32(U3_DEVICE_CONF, (rd32(U3_DEVICE_CONF) & ~((1u << 18) | (1u << 16))) | (1u << 17));
 	wr32(U3_DEVICE_CONF, rd32(U3_DEVICE_CONF) & ~(0x7fu << 24));
 	wr32(U3_EP0CSR, 64u);
@@ -498,6 +504,8 @@ static inline void usb_cdc_poll(void)
 			g_cdc.ep0_wait_setaddr = 0;
 			g_cdc.ep0_buf = 0;
 			g_cdc.ep0_len = 0;
+			g_cdc.ep0_need_dataend = 0;
+			g_cdc.ep0_in_active = 0;
 			wr32(U3_DEVICE_CONF, rd32(U3_DEVICE_CONF) & ~(0x7fu << 24));
 			cdc_config_endpoints();
 		}
@@ -515,9 +523,19 @@ static inline void usb_cdc_poll(void)
 		/* Handle USB 2.0 SET_CONFIGURATION/etc. clean; leave pending SET_ADDR already applied */
 		g_cdc.ep0_wait_setaddr = 0u;
 	if (csr0 & U3_EP0_SETUPPKTRDY) {
+		g_cdc.ep0_in_active = 0;
+		g_cdc.ep0_need_dataend = 0;
 		cdc_handle_setup();
-	} else if (g_cdc.ep0_len && !(csr0 & U3_EP0_TXPKTRDY)) {
-		cdc_ep0_send_next();
+	} else if (g_cdc.ep0_in_active && !(csr0 & U3_EP0_TXPKTRDY)) {
+		if (g_cdc.ep0_len) {
+			cdc_ep0_send_next();
+		} else if (g_cdc.ep0_need_dataend) {
+			g_cdc.ep0_need_dataend = 0;
+			g_cdc.ep0_in_active = 0;
+			cdc_ep0_write_csr(U3_EP0_DATAEND);
+		} else {
+			g_cdc.ep0_in_active = 0;
+		}
 	} else if (csr0 & U3_EP0_RXPKTRDY) {
 		uint32_t n = rd32(U3_RXCOUNT0) & 0x3ffu;
 		if (n) cdc_fifo_read(0u, 0, n);

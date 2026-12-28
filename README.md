@@ -29,7 +29,7 @@ Lives safely inside the `32 MiB` `boot` partition (`/dev/block/sdc43`) — never
   - **Fastboot** — `MT6359` `RTC_PDN1` `bit 13 = 1` → warm reboot into bootloader
 - **Controls:** `Vol Up / Vol Down` moves and pauses the `5s` auto-boot countdown · `Power` boots immediately
 - **Bare-metal UI:** Custom `200×200` DualCore emblem + 4 anti-aliased `72×72` icons (`21.7 KB` RLE RGB565 in [`mtkloader/dualcore_logos.h`](mtkloader/dualcore_logos.h))
-- **USB-C Serial Console (WIP):** Polled PIO CDC-ACM driver for `usb3@11200000` (`MTU3`/`SSUSB`) in [`mtkloader/mtk_usb_cdc.h`](mtkloader/mtk_usb_cdc.h) — reaches host enumeration (`enumerating...`), currently debugging `MU3D` `EP0` handshake
+- **USB-C Serial Console:** Live polled PIO CDC-ACM driver for `usb3@11200000` (`MTU3`/`SSUSB`) in [`mtkloader/mtk_usb_cdc.h`](mtkloader/mtk_usb_cdc.h) — enumerates natively as `COMx` / `ttyACM` (`VID_1209:PID_DC01`, zero drivers required)
 
 ---
 
@@ -44,7 +44,7 @@ Lives safely inside the `32 MiB` `boot` partition (`/dev/block/sdc43`) — never
 | **Hardware Buttons** | ✅ Working | Power (`MT6359 0x2a` bit 1), Vol Up (`0x2a` bit 3), Vol Down (`kpd 0xfbfd`); `power_exit=5` returns to Android |
 | **Battery & Charging** | 🟡 Partial | `MT6359 CHR_CON0` bit 0 plug/unplug (`500 ms` poll) + RTC handoff %; `BATADC` voltage curve still `MT6358` |
 | **Touch (`NT36672C_NF`)** | 🟡 Debugging | `HW SPI3` verified (`0C 00 00 72 66 03`, `GPIO 1` IRQ fires); reading `0x22D00` currently returns `FW_INFO` (`0af510240438/b5`) |
-| **USB-C Serial (`SSUSB`)** | 🟡 Debugging | `U2PHY` recover + `INFRACFG_AO_USB_CG` + `SOFT_CONN` trigger host `EP0 SETUP`; tuning `MU3D` `SET_ADDRESS` / `DPHTX` |
+| **USB-C Serial (`SSUSB`)** | ✅ Working | Polled PIO CDC-ACM (`VID_1209:PID_DC01`) enumerates natively as `COMx` / `ttyACM` over USB-C |
 | **GPU DVFS (`270→735/850 MHz`)** | ⬜ TODO | OPP table verified in [`docs/HARDWARE_MAP.md`](docs/HARDWARE_MAP.md); needs `redwood_pwrap_lock()` around PMIC writes |
 | **Power-Button Wake** | ⬜ TODO | Locking blanks framebuffer (`sid == 0`); wake stays black |
 | **Wallpaper (HEIC)** | ⬜ TODO | Needs software HEVC decode (`inject_media.c`) |
@@ -98,7 +98,7 @@ python3 path/to/chainboot.py path/to/android-boot.img mtkloader/mtkloader.bin ou
 
 PRs and issues welcome! Highest-impact areas right now:
 - **Touch:** Fix `nvt_read(0x22D00)` returning `FW_INFO` (`0af510240438/b5`) instead of touch events on `NT36672C_NF`
-- **USB Serial:** Finish `MU3D` (`usb3@11200000`) `EP0` CDC-ACM enumeration and hook `loader_log_putc`
+- **XNU Live USB Serial:** Hook `redwood_usbserial.c` into `loader_log` so every XNU line streams live over `COMx`
 - **GPU DVFS:** Scale `Mali-G76` from `270 MHz` to `735 / 850 MHz` safely with `redwood_pwrap_lock()`
 - **Battery / Display / Wi-Fi / Audio:** `MT6359` `BATADC` divider, wake blanking fix, `MT6631`, and `MT6785` AFE PCM
 
