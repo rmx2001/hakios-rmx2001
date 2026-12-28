@@ -401,14 +401,16 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
 				if (!is_all_ff(buffer) && !is_fwinfo_echo(buffer)) {
 					bool ok = nvt_checksum_ok(buffer);
 					if (ok) cs_ok++; else cs_bad++;
-					if (++pkt_log_cnt <= 15) {
+					if (++pkt_log_cnt <= 5) {
 						printf("nvt-r#%u ar=%d cs=%s b=%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x b64=%02x\n",
 						    pkt_log_cnt, auto_resync, ok ? "ok" : "bad",
 						    buffer[0],buffer[1],buffer[2],buffer[3],buffer[4],buffer[5],
 						    buffer[6],buffer[7],buffer[8],buffer[9],buffer[10],buffer[11],
 						    buffer[64]);
 					}
-					report(buffer);
+					if (ok) {
+						report(buffer);
+					}
 				}
 			}
 			if (errors >= 10) {
