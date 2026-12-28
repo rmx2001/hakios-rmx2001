@@ -64,3 +64,15 @@ Every address and pin below was verified on a real **Realme 6 (`RMX2001`, RUI 1.
 - `VSRAM_GPU`: `0x14a6` / `0x14a8`
 - `VGPU11`: `0x15a6` / `0x15a8` / `0x15ac`
 - `BATADC` conversion still uses `MT6358` divider (reports `0.00%` by voltage; RTC handoff % works)
+
+## DualCore RTC Reboot Flags (`MT6359`, from `wd_api.c` / `mtk_rtc_hal.c`)
+- `MT6359_RTC_BBPU = 0x0588` (`CBUSY` bit `6`), `RTC_PROT = 0x05bc` (unlock `0x586a`, `0x9136`), `RTC_WRTGR = 0x05c2`
+- `MT6359_RTC_PDN1 = 0x05b4`:
+  - **Recovery**: bits `[5:4] = 0x1` (`0x0010`) + `WRTGR` → `wdt_reset()`
+  - **Fastboot**: bit `13 = 1` (`0x2000`) + `WRTGR` → `wdt_reset()`
+
+## USB 2.0/3.0 Device Controller (`MTU3` / `SSUSB`)
+- `SSUSB MAC`: `0x11200000` (`DEV +0x1000`, `EPCTL_CSR +0x1800`, `USB2_CSR +0x3400`)
+- `SSUSB IPPC`: `0x11203e00`
+- `U2PHY` (`usbphy0 @ 0x11e40000`, `COM_BASE = +0x300`): `0x11e40300` (`ACR6 +0x18`, `ACR4 +0x20`, `DTM0 +0x68`, `DTM1 +0x6c`)
+- Clock gate: `INFRACFG_AO_USB_CG` = `0x100010a8` (`MODULE_SW_CG_2_CLR`) bit `1`

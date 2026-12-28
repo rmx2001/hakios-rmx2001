@@ -22,6 +22,12 @@
 #include <stdint.h>
 #include "mtkdbg.h"
 #include "dualcore_logos.h"
+#ifndef DC_USB_SERIAL
+#define DC_USB_SERIAL     1
+#endif
+#if DC_USB_SERIAL
+#include "mtk_usb_cdc.h"
+#endif
 
 #define DC_BOOT_ANDROID   0
 #define DC_BOOT_IOS       1
@@ -299,8 +305,72 @@ static inline void dc_show_status(int sel)
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	dc_draw_rle((PANEL_W - DC_LOGO_W) / 2u, 900u, DC_LOGO_W, DC_LOGO_H, dc_logo_rle, DC_LOGO_PAIRS, 1);
 	dc_str_center(1160u, msgs[sel], 3u, accents[sel], 0xff000000u);
+#if DC_USB_SERIAL
+	usb_cdc_puts("\n[DualCore] ");
+	usb_cdc_puts(msgs[sel]);
+	usb_cdc_puts("\n");
+	for (uint32_t i = 0; i < 1400u; i++) {
+		usb_cdc_poll();
+		dbg_delay_us(250);
+	}
+	if (sel == DC_BOOT_ANDROID) {
+		usb_cdc_disconnect();
+	}
+#else
 	dbg_delay_ms(350);
+#endif
 }
+
+#if DC_USB_SERIAL
+static inline void dc_draw_usb_badge(void)
+{
+	char b[48];
+	uint32_t n = 0;
+	const char *p = "USB Serial: ";
+	uint32_t col = 0xff64748bu;
+	while (*p) b[n++] = *p++;
+	if (g_cdc.dtr_open) {
+		p = g_cdc.is_hs ? "COM connected (HS)" : "COM connected (FS)";
+		col = 0xff3ddc84u;
+	} else if (g_cdc.configured) {
+		p = g_cdc.is_hs ? "COM ready (HS)" : "COM ready (FS)";
+		col = 0xff38bdf8u;
+	} else if (g_cdc.setups > 0u) {
+		p = "enumerating...";
+		col = 0xffffb020u;
+	} else if (g_cdc.resets > 0u) {
+		p = "bus reset seen";
+		col = 0xffffb020u;
+	} else {
+		p = "waiting for PC";
+	}
+	while (*p) b[n++] = *p++;
+	b[n] = '\0';
+	fb_rect(180u, 616u, PANEL_W - 360u, 26u, 0xff000000u);
+	dc_str_center(616u, b, 1u, col, 0xff000000u);
+	/* Compact live USB enumeration line so any EP0 quirk is visible in one photo */
+	{
+		static const char hx[] = "0123456789abcdef";
+		char d[96];
+		uint32_t k = 0;
+		const char *lbl[4] = { "rst=", " stp=", " req=", " val=" };
+		uint32_t val[4] = {
+			g_cdc.resets,
+			g_cdc.setups,
+			g_cdc.last_req,
+			g_cdc.last_wval,
+		};
+		for (int i = 0; i < 4; i++) {
+			for (const char *q = lbl[i]; *q; q++) d[k++] = *q;
+			int start = (i < 2) ? 12 : 12;
+			for (int sh = start; sh >= 0; sh -= 4) d[k++] = hx[(val[i] >> sh) & 0xfu];
+		}
+		d[k] = '\0';
+		fb_rect(40u, 662u, PANEL_W - 80u, 20u, 0xff000000u);
+		dc_str_center(662u, d, 1u, 0xff64748bu, 0xff000000u);
+	}
+}
+#endif
 
 /* Interactive DualCore boot selector. Returns DC_BOOT_*. */
 static inline int dualcore_menu(void)
@@ -313,6 +383,13 @@ static inline int dualcore_menu(void)
 	uint32_t prev_keys = dc_read_keys();
 	uint32_t stable = prev_keys, seen = prev_keys;
 	uint32_t last_sec = 99u;
+#if DC_USB_SERIAL
+	int last_usb_sig = -1;
+	int last_dtr = 0;
+	usb_cdc_init();
+	usb_cdc_puts("\n=== DualCore Boot Manager (RMX2001 / MT6785T) ===\n");
+	usb_cdc_puts("Options: [0] Android  [1] iOS 16.5  [2] Recovery  [3] Fastboot\n");
+#endif
 
 	if (!fbc.base) {
 		return DC_DEFAULT_ITEM;
@@ -327,6 +404,9 @@ static inline int dualcore_menu(void)
 		dc_str(tx + 4u * 8u * 5u, 478u, "Core", 5u, 0xffe8f1ffu, 0xff000000u);
 	}
 	dc_str_center(578u, "BOOT MANAGER - RMX2001", 2u, 0xff6b7280u, 0xff000000u);
+#if DC_USB_SERIAL
+	dc_draw_usb_badge();
+#endif
 	fb_rect(180u, 646u, PANEL_W - 360u, 2u, 0xff1f2937u);
 	for (int i = 0; i < DC_NUM_ITEMS; i++) {
 		dc_draw_card(i, i == sel);
@@ -350,6 +430,9 @@ static inline int dualcore_menu(void)
 			dc_draw_card(old, 0);
 			dc_draw_card(sel, 1);
 			dc_draw_footer(0u, total_ms, 1, sel);
+#if DC_USB_SERIAL
+			usb_cdc_puts("[DualCore] key UP -> moved selection\n");
+#endif
 		} else if (pressed & DC_KEY_DOWN) {
 			int old = sel;
 			sel = (sel + 1) % DC_NUM_ITEMS;
@@ -357,6 +440,9 @@ static inline int dualcore_menu(void)
 			dc_draw_card(old, 0);
 			dc_draw_card(sel, 1);
 			dc_draw_footer(0u, total_ms, 1, sel);
+#if DC_USB_SERIAL
+			usb_cdc_puts("[DualCore] key DOWN -> moved selection\n");
+#endif
 		} else if (pressed & DC_KEY_POWER) {
 			dc_show_status(sel);
 			return sel;
@@ -376,7 +462,26 @@ static inline int dualcore_menu(void)
 			}
 		}
 
+#if DC_USB_SERIAL
+		for (uint32_t p = 0; p < 80u; p++) {
+			usb_cdc_poll();
+			dbg_delay_us(250);
+		}
+		if (g_cdc.dtr_open && !last_dtr) {
+			usb_cdc_puts("\n=== DualCore Serial Connected ===\n");
+			usb_cdc_puts("RMX2001 MT6785T SSUSB CDC-ACM online!\n");
+		}
+		last_dtr = g_cdc.dtr_open;
+		int sig = (g_cdc.dtr_open << 28) | (g_cdc.configured << 27) |
+		          ((int)(g_cdc.resets & 0xfu) << 20) | ((int)(g_cdc.setups & 0xfu) << 16) |
+		          (int)g_cdc.last_req;
+		if (sig != last_usb_sig) {
+			last_usb_sig = sig;
+			dc_draw_usb_badge();
+		}
+#else
 		dbg_delay_ms(20);
+#endif
 	}
 }
 
