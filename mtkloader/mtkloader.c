@@ -28,6 +28,12 @@
 #include "nvt.h"
 #include "begonia_extents.h"
 #include "../xnuloader/identity.h"
+#ifndef USE_DUALCORE_MENU
+#define USE_DUALCORE_MENU   1
+#endif
+#if USE_DUALCORE_MENU
+#include "dualcore_ui.h"
+#endif
 
 /* XNU's view of memory: one contiguous range that nothing else (LK, Android, TEE, ATF, the
  * framebuffer) uses; 0xc0000000-0xfe000000 is free DRAM on this board. */
@@ -3529,9 +3535,21 @@ void mtkloader_main(uint64_t dtb)
 	wdt_disable();
 	chain_android();
 #endif
+#if USE_DUALCORE_MENU
+	if (!pmsg_take(boot_xnu_flag, sizeof(boot_xnu_flag) - 1)) {
+		int dc_choice = dualcore_menu();
+		if (dc_choice == DC_BOOT_ANDROID) {
+			chain_android();
+		} else if (dc_choice == DC_BOOT_RECOVERY || dc_choice == DC_BOOT_FASTBOOT) {
+			dc_reboot_to_mode(dc_choice);
+		}
+		/* DC_BOOT_IOS falls through to run_xnu() */
+	}
+#else
 	if (!boot_choice()) {
 		chain_android();
 	}
+#endif
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	fbc.x = 0;
 	fbc.y = fbc.top = 0;
