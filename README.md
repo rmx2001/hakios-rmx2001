@@ -55,13 +55,38 @@ Lives safely inside the `32 MiB` `boot` partition (`/dev/block/sdc43`) — never
 
 ---
 
+## iOS 16.5 Auto-Setup (Windows & Linux)
+
+Requires a connected Android device with **USB debugging** and a **root shell** (`BakaSU` / `KernelSU` / `Magisk`). Uses **`aria2c`** (16 IPv4 connections across dual Apple CDN mirrors, with live speed, progress %, and ETA) to download `iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw`, verifies SHA-256, extracts the 3 DMGs (`rootfs.dmg`, `cryptex.dmg`, `cryptex-app.dmg`), creates `/data/hakios/` on the phone, and pushes/verifies `system.apfs` when present:
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/itzlalpekhlua/hakios-rmx2001/main/tools/setup-ios165/setup-ios165.ps1 -OutFile setup-ios165.ps1
+.\setup-ios165.ps1
+# With an already-built system.apfs (+ optional my_custom firmware staging):
+.\setup-ios165.ps1 -SystemApfs .\system.apfs -StageMyCustom
+```
+
+**Linux / macOS:**
+```bash
+curl -fsSLO https://raw.githubusercontent.com/itzlalpekhlua/hakios-rmx2001/main/tools/setup-ios165/setup-ios165.sh
+chmod +x setup-ios165.sh
+./setup-ios165.sh
+# With an already-built system.apfs (+ optional my_custom firmware staging):
+./setup-ios165.sh --system-apfs ./system.apfs --stage-my-custom
+```
+
+> `system.apfs` is generated locally from Apple's official IPSW (not redistributed here). On Windows, `aria2c` auto-installs via `winget` if missing.
+
+---
+
 ## Repository Structure
 
 ```text
 mtkloader/          Bare-metal ARM64 loader, DualCore UI, RLE logos, SSUSB CDC-ACM driver
 xnu-drivers/        RMX2001 XNU drivers (Mali-G76, NT36672C, keys, battery, framebuffer)
 patches/            Unified diffs against upstream hakios-lancelot
-tools/              Helper scripts (gen_nvtfw.py)
+tools/              Helper scripts (setup-ios165, anykernel, gen_nvtfw.py)
 docs/               DualCore logo asset & verified MT6785T hardware register map
 ```
 
