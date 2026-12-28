@@ -26,14 +26,14 @@
 #include "mtkspi.h"
 #include "tcm.h"
 #include "nvt.h"
-#include "begonia_extents.h"
-#include "../xnuloader/identity.h"
 #ifndef USE_DUALCORE_MENU
-#define USE_DUALCORE_MENU   1
+#define USE_DUALCORE_MENU 1
 #endif
 #if USE_DUALCORE_MENU
 #include "dualcore_ui.h"
 #endif
+#include "begonia_extents.h"
+#include "../xnuloader/identity.h"
 
 /* XNU's view of memory: one contiguous range that nothing else (LK, Android, TEE, ATF, the
  * framebuffer) uses; 0xc0000000-0xfe000000 is free DRAM on this board. */
@@ -372,6 +372,13 @@ static void out_putc(char c)
 	}
 	uart_putc(c);
 	dbg_putc(c);
+#if USE_DUALCORE_MENU && DC_USB_SERIAL
+	if (g_cdc.configured) {
+		if (c == '\n') usb_cdc_putc('\r');
+		usb_cdc_putc(c);
+		if (c == '\n') usb_cdc_poll();
+	}
+#endif
 }
 
 static void out(const char *s)
@@ -2166,29 +2173,87 @@ static uint8_t touch_bring_up(void)
  * the image the phone's own kernel carries; here we only say what came of it, while there is still
  * a console to say it to.
  */
+static void out_h2(uint8_t v)
+{
+	static const char hex[] = "0123456789abcdef";
+	out_putc(hex[(v >> 4) & 0xf]);
+	out_putc(hex[v & 0xf]);
+}
+
+static void out_bytes(const uint8_t *b, int n)
+{
+	for (int i = 0; i < n; i++) out_h2(b[i]);
+}
+
+static void cdc_drain(void)
+{
+#if USE_DUALCORE_MENU && DC_USB_SERIAL
+	for (int i = 0; i < 2000 && g_cdc.configured && g_cdc.tx_head != g_cdc.tx_tail; i++) {
+		usb_cdc_poll();
+		dbg_delay_us(50);
+	}
+#endif
+}
+
+static void nvt_read_ff(uint32_t addr, uint8_t *rx, unsigned len, int setpg)
+{
+	uint8_t tx[130];
+	if (len > 126u) len = 126u;
+	if (setpg) (void)nvt_set_page(addr);
+	tx[0] = (uint8_t)(addr & 0x7fu);
+	for (unsigned i = 1; i < len + 2u; i++) tx[i] = 0xffu;
+	for (unsigned i = 0; i < len + 2u; i++) rx[i] = 0xeeu;
+	(void)nvt_xfer(tx, rx, len + 2u);
+}
+
+static void nvt_bb_xfer_f(const uint8_t *tx, uint8_t *rx, unsigned len, unsigned dly_us)
+{
+	rmx_gpio_mode(NVT_PIN_MO, 0);
+	rmx_gpio_mode(NVT_PIN_CS, 0);
+	rmx_gpio_mode(NVT_PIN_CLK, 0);
+	rmx_gpio_mode(NVT_PIN_MI, 0);
+	rmx_gpio_dir(NVT_PIN_MO, 1);
+	rmx_gpio_dir(NVT_PIN_CS, 1);
+	rmx_gpio_dir(NVT_PIN_CLK, 1);
+	rmx_gpio_dir(NVT_PIN_MI, 0);
+	rmx_gpio_set(NVT_PIN_CLK, 0);
+	rmx_gpio_set(NVT_PIN_CS, 1);
+	dbg_delay_us(dly_us * 2u);
+	rmx_gpio_set(NVT_PIN_CS, 0);
+	dbg_delay_us(dly_us);
+	for (unsigned i = 0; i < len; i++) {
+		uint8_t ob = tx ? tx[i] : 0xffu, ib = 0u;
+		for (int b = 7; b >= 0; b--) {
+			rmx_gpio_set(NVT_PIN_MO, (ob >> b) & 1);
+			dbg_delay_us(dly_us);
+			rmx_gpio_set(NVT_PIN_CLK, 1);
+			dbg_delay_us(dly_us);
+			ib = (uint8_t)((ib << 1) | (uint8_t)rmx_gpio_get(NVT_PIN_MI));
+			rmx_gpio_set(NVT_PIN_CLK, 0);
+		}
+		if (rx) rx[i] = ib;
+	}
+	dbg_delay_us(dly_us);
+	rmx_gpio_set(NVT_PIN_CS, 1);
+	dbg_delay_us(dly_us * 2u);
+	rmx_gpio_mode(NVT_PIN_MO, 1);
+	rmx_gpio_mode(NVT_PIN_CS, 1);
+	rmx_gpio_mode(NVT_PIN_CLK, 1);
+	rmx_gpio_mode(NVT_PIN_MI, 1);
+}
+
 static void nvt_touch_bring_up(void)
 {
-	uint8_t info[8] = {0}, rst = 0;
-	struct nvt_info ni;
-
+	uint8_t rx[16] = { 0 };
 	nvt_hw_init();
-	dbg_delay_ms(10);
-	/* Wake from sleep if TWRP/Android left fw running in 0x11 sleep mode */
-	(void)nvt_write8(NVT_EVENT_BUF | NVT_HOST_CMD, 0x13u);
-	dbg_delay_ms(15);
-	(void)nvt_read(NVT_EVENT_BUF | NVT_FWINFO, info, 8);
-	(void)nvt_read(NVT_EVENT_BUF | NVT_RESET_COMPLETE, &rst, 1);
-	int fw_ok = ((uint8_t)(info[0] + info[1]) == 0xffu) && info[0] != 0;
-	if (!fw_ok) {
-		(void)nvt_bring_up(&ni);
-		/* REMOVED 0x13: on RMX2001 NT36672C_NF, 0x13 is CMD_OPEN_BLACK_GESTURE! */
-		(void)nvt_read(NVT_EVENT_BUF | NVT_FWINFO, info, 8);
-		(void)nvt_read(NVT_EVENT_BUF | NVT_RESET_COMPLETE, &rst, 1);
-	}
-	out("touch: fw="); out_hex(info[0]); out("/"); out_hex(info[1]);
-	out(" rst="); out_hex(rst);
-	out(" "); out_dec(((uint32_t)info[4] << 8) | info[5]);
-	out("x"); out_dec(((uint32_t)info[6] << 8) | info[7]); out("\n");
+	dbg_delay_ms(5);
+	nvt_read_ff(0x1F64Eu, rx, 6, 1);
+	out("nvt: cid="); out_bytes(rx + 2, 6);
+	(void)nvt_set_page(NVT_EVENT_BUF);
+	out(" irq="); out_dec((uint32_t)rmx_gpio_get(NVT_PIN_IRQ));
+	out(" rst="); out_dec((uint32_t)rmx_gpio_get(NVT_PIN_RESET));
+	out("\n");
+	cdc_drain();
 }
 
 /* ---- the big cores' clock ---- */
@@ -3543,7 +3608,6 @@ void mtkloader_main(uint64_t dtb)
 		} else if (dc_choice == DC_BOOT_RECOVERY || dc_choice == DC_BOOT_FASTBOOT) {
 			dc_reboot_to_mode(dc_choice);
 		}
-		/* DC_BOOT_IOS falls through to run_xnu() */
 	}
 #else
 	if (!boot_choice()) {

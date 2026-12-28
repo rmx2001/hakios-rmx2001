@@ -38,13 +38,13 @@ Lives safely inside the `32 MiB` `boot` partition (`/dev/block/sdc43`) — never
 | Subsystem | Status | Details |
 |---|---|---|
 | **DualCore Boot Manager** | ✅ Working | Custom logo, debounced buttons, Android / iOS / Recovery / Fastboot |
-| **XNU / iOS 16.5 Boot** | ✅ Working | Reaches SpringBoard; `system.apfs` read from `/data/hakios/system.apfs` |
-| **Display (`1080×2400`)** | ✅ Working | `fbscale=2 fbfit=2` fills 100% height (`fbfit=1` option clears punch-hole) |
-| **Mali-G76 MC4 GPU** | ✅ Working | Step `6/6`, 4-level / 48-bit MMU, Mesa `25.0.7` Panfrost (`86–115 µs/job` at `270 MHz`) |
+| **XNU / iOS 16.5 Boot** | ✅ Working | 7-core SMP (`cpus=7`: 2× A76 + 5× A55); reaches SpringBoard via `/data/hakios/system.apfs` |
+| **Display (`1080×2400`)** | ✅ Working | `750×1624` scaled via `fbscale=2 fbfit=2` to fill 100% height (`fbfit=1` clears punch-hole) |
+| **Mali-G76 MC4 GPU** | ✅ Working | Step `6/6`, 4-level / 48-bit MMU, Mesa `25.0.7` Panfrost (`7.5 ms/frame` avg at `270 MHz`) |
 | **Hardware Buttons** | ✅ Working | Power (`MT6359 0x2a` bit 1), Vol Up (`0x2a` bit 3), Vol Down (`kpd 0xfbfd`); `power_exit=5` returns to Android |
-| **Battery & Charging** | 🟡 Partial | `MT6359 CHR_CON0` bit 0 plug/unplug (`500 ms` poll) + RTC handoff %; `BATADC` voltage curve still `MT6358` |
-| **Touch (`NT36672C_NF`)** | 🟡 Debugging | `HW SPI3` verified (`0C 00 00 72 66 03`, `GPIO 1` IRQ fires); reading `0x22D00` currently returns `FW_INFO` (`0af510240438/b5`) |
-| **USB-C Serial (`SSUSB`)** | ✅ Working | Polled PIO CDC-ACM (`VID_1209:PID_DC01`) enumerates natively as `COMx` / `ttyACM` over USB-C |
+| **Battery & Charging** | ✅ Working | `MT6359 BATADC` (`COUNT_NV=192261`) + `CHR_CON0` plug/unplug (`500 ms` poll) + RTC handoff % |
+| **Touch (`NT36672C_NF`)** | ✅ Working | `HW SPI3` (`0x11013000`), `nvt_read_nopage` `EVENT_BUF` polling (`500 µs` IRQ, `TIANMA` panel, `554/562` valid CRC packets) |
+| **USB-C Serial (`SSUSB`)** | ✅ Working | Live `mtkloader` + XNU console over polled PIO CDC-ACM (`VID_1209:PID_DC01`, `COMx` / `ttyACM`) |
 | **GPU DVFS (`270→735/850 MHz`)** | ⬜ TODO | OPP table verified in [`docs/HARDWARE_MAP.md`](docs/HARDWARE_MAP.md); needs `redwood_pwrap_lock()` around PMIC writes |
 | **Power-Button Wake** | ⬜ TODO | Locking blanks framebuffer (`sid == 0`); wake stays black |
 | **Wallpaper (HEIC)** | ⬜ TODO | Needs software HEVC decode (`inject_media.c`) |
@@ -80,12 +80,11 @@ python3 tools/gen_nvtfw.py path/to/FW_NT36672C_NF_JDI.bin mtkloader/nvtfw.h
 # 2. Build DualCore + mtkloader
 cd mtkloader
 ./build.sh \
-  -DXNU_CORES=4 \
-  -DXNU_WDT_SECONDS=0 \
+  -DXNU_CORES=7 \
   -DXNU_RETURN_AFTER='"600"' \
-  -DXNU_EXTRA_ARGS='"cpus=4 fbscale=2 fbfit=2 touchscreen=4 buttons=4 power_exit=5 mtkbatt=1 mali=1 max_cpumon_percentage=100"'
+  -DXNU_EXTRA_ARGS='"cpus=7 fbscale=2 fbfit=2 touchscreen=4 buttons=4 power_exit=5 mtkbatt=1 mali=1 usbserial=1 max_cpumon_percentage=100"'
 
-# 3. Pack boot image
+# 3. Pack boot image (pass your stock or rooted Android boot.img)
 python3 path/to/mkpayload.py -o payload.bin kernel=path/to/mach.development.bcm2837 ramdisk=path/to/root.apfs
 python3 path/to/chainboot.py path/to/android-boot.img mtkloader/mtkloader.bin out.img payload.bin
 ```
@@ -97,10 +96,10 @@ python3 path/to/chainboot.py path/to/android-boot.img mtkloader/mtkloader.bin ou
 ## Contributing
 
 PRs and issues welcome! Highest-impact areas right now:
-- **Touch:** Fix `nvt_read(0x22D00)` returning `FW_INFO` (`0af510240438/b5`) instead of touch events on `NT36672C_NF`
-- **XNU Live USB Serial:** Hook `redwood_usbserial.c` into `loader_log` so every XNU line streams live over `COMx`
-- **GPU DVFS:** Scale `Mali-G76` from `270 MHz` to `735 / 850 MHz` safely with `redwood_pwrap_lock()`
-- **Battery / Display / Wi-Fi / Audio:** `MT6359` `BATADC` divider, wake blanking fix, `MT6631`, and `MT6785` AFE PCM
+- **GPU DVFS:** Scale `Mali-G76 MC4` from `270 MHz` to `735 / 850 MHz` safely with `redwood_pwrap_lock()`
+- **Power-Button Wake:** Fix black screen on wake after locking blanks the framebuffer (`sid == 0`)
+- **Touch Polish:** Drop the rare `~1.4%` mid-update checksum failures and trim debug logs in `redwood_nvt.c`
+- **Wallpaper / Wi-Fi / Audio:** Software HEVC decode (`inject_media.c`), `MT6631` CONNSYS, and `MT6785` AFE PCM
 
 See [`docs/HARDWARE_MAP.md`](docs/HARDWARE_MAP.md) for verified MMIO addresses, GPIO pins, OPP tables, and RTC reboot flags.
 

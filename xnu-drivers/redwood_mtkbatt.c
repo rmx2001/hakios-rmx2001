@@ -90,7 +90,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define VBUS_MV_NOMINAL         5000            /* what a USB port gives, when VCDT cannot be read */
 #define USB_CURRENT_UA          500000          /* usb/current_max on Android, lk_charger's usb_charger_current */
 
-#define COUNT_NV                164795          /* 1.8 V x 3 / 32768, in nV a count */
+#define COUNT_NV                192261          /* MT6359: 1.8 V x 3.5 / 32768 (RMX2001: 20257 cts -> 3895 mV ~ 51% vs RTC 55%) */
 #define FG_COUNT_NA             762939          /* 250 mV / 65536 over 5 mOhm, in nA a count */
 #define CAR_COUNT_PAH           107425          /* run 764: 9.94 mAh by the current while the counter fell 92546, in pAh a count */
 #define FULL_MV                 4410

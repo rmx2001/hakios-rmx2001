@@ -293,9 +293,11 @@ static uint8_t nvt_download(void)
 	uint8_t state = 0;
 	for (uint32_t i = 0; i < sizeof(nvt_diag); i++) ((uint8_t *)&nvt_diag)[i] = 0;
 
+	(void)nvt_write8(NVT_SWRST_N8, 0xAAu); /* hakios-xaga sw_reset_idle */
+	dbg_delay_ms(2);
 	if (nvt_write8(NVT_SWRST_N8, 0x69u)) return 0;
 	dbg_delay_ms(10);
-	if (nvt_write8(NVT_SPI_READ_FAST, 0x69u)) return 0; /* RMX2001 NT36672C_noflash line 219 */
+	if (nvt_write8(NVT_SPI_READ_FAST, 0x00u)) return 0; /* hakios-xaga & hakios-apollo: fast read OFF */
 	dbg_delay_ms(2);
 
 	for (uint32_t i = 0; i < NVT_PART_COUNT; i++) {
