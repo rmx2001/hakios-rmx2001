@@ -1,0 +1,17 @@
+--- /root/hakios-rmx2001/hakios-rmx2042/third_party/hakios-lancelot/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOMobileFramebuffer.cpp.orig	2026-12-27 18:23:31.029505074 +0530
++++ /root/hakios-rmx2001/hakios-rmx2042/third_party/hakios-lancelot/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOMobileFramebuffer.cpp	2026-12-27 18:23:31.036269847 +0530
+@@ -643,10 +643,12 @@
+ 		    fFillWidth, fCropX);
+ 	} else if (gFBFit == 1 && fPanelWidth != 0 && fWidth != 0 && (uint64_t) fPanelHeight * fWidth > (uint64_t) fHeight * fPanelWidth + fWidth) {
+ 		uint32_t fit = (uint32_t) ((uint64_t) fPanelWidth * fHeight / fWidth);
++		/* RMX2001 punch-hole clearance: bottom-align inside 2400 rows (y0 = 2400 - 2338 = 62). */
++		uint32_t y0 = (fPanelHeight > fit) ? (fPanelHeight - fit) : 0;
+ 
+-		fBase += (size_t) ((fPanelHeight - fit) / 2) * fRowBytes;
++		fBase += (size_t) y0 * fRowBytes;
+ 		IOLog("MiniIOMobileFramebuffer: the picture keeps its proportions: %u of the panel's %u rows, from row %u\n",
+-		    fit, fPanelHeight, (fPanelHeight - fit) / 2);
++		    fit, fPanelHeight, y0);
+ 		fPanelHeight = fit;
+ 	}
+ 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {

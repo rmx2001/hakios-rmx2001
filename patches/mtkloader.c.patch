@@ -1,0 +1,171 @@
+--- /root/hakios-rmx2001/rmx2001-mtkloader/mtkloader.c.orig	2026-12-27 17:22:22.218332697 +0530
++++ /root/hakios-rmx2001/rmx2001-mtkloader/mtkloader.c	2026-12-28 11:58:22.404706799 +0530
+@@ -1511,7 +1511,49 @@
+ 	dbg_puts("=== end of XNU log ===\n");
+ 	save_host_keep(&xsyms);
+ 	show_log_tail(40);
+-	dbg_delay_ms(20000);
++	if (screen) {
++		/* Draw matching diagnostic lines from XNU log directly at top of screen for 25s */
++		fbc.base = screen;
++		fb_rect(0, 0, PANEL_W, 1200, 0xff000000u);
++		fbc.x = 48; fbc.y = fbc.top = 240; fbc.fg = 0xff40ff40u;
++		out("=== iOS DIAGNOSTICS (RMX2001) ===\n");
++		fbc.fg = 0xffffffffu;
++		const volatile char *lp_buf = (const volatile char *)log_pa;
++		uint32_t lstart = 0, drawn = 0;
++		uint32_t scan_n = len > 524288u ? 524288u : len;
++		uint32_t scan_0 = len > scan_n ? len - scan_n : 0u;
++		lstart = scan_0;
++		for (uint32_t i = scan_0; i < len && drawn < 44u; i++) {
++			if (lp_buf[i] == '\n' || i + 1u == len) {
++				uint32_t ll = i - lstart;
++				/* Match lines starting with mali, nvt:, keys:, bbd, redwood: lib, panic */
++				if (ll >= 4u) {
++					char c0 = lp_buf[lstart], c1 = lp_buf[lstart+1], c2 = lp_buf[lstart+2], c3 = lp_buf[lstart+3];
++					int hit = (c0=='m'&&c1=='a'&&c2=='l'&&c3=='i') ||
++					          (c0=='n'&&c1=='v'&&c2=='t'&&c3==':') ||
++					          0 ||
++					          0 ||
++					          0 ||
++					          (c0=='p'&&c1=='a'&&c2=='n'&&c3=='i') ||
++					          (c0=='r'&&c1=='e'&&c2=='d'&&c3=='w'&&lp_buf[lstart+8]=='f');
++					if (hit) {
++						if (ll > 65u) ll = 65u;
++						for (uint32_t j = 0; j < ll; j++) {
++							char ch = lp_buf[lstart + j];
++							if (ch >= 32 && ch < 127) fbcon_putc(ch);
++						}
++						fbcon_putc('\n'); fbc.x = 48;
++						drawn++;
++					}
++				}
++				lstart = i + 1u;
++			}
++		}
++		if (drawn == 0u) out("(no matching lines found in log)\n");
++		dcache_clean_range(screen, (uint64_t)fbc.pitch * 1200u);
++		fbc.base = 0;
++	}
++	dbg_delay_ms(25000);
+ 	reset_board();
+ }
+ 
+@@ -2120,74 +2162,27 @@
+  */
+ static void nvt_touch_bring_up(void)
+ {
+-	struct nvt_info info;
+-	int up = nvt_bring_up(&info);
++	uint8_t info[8] = {0}, rst = 0;
++	struct nvt_info ni;
+ 
+-	out(nvt_was_awake ? "touch: found Android's firmware running; sent the image anyway, attempt "
+-	    : "touch: the chip was in its bootloader; sent the image, attempt ");
+-	out_dec((uint32_t)nvt_attempts);
+-	out("\n");
+-	out("touch: last download: SRAM read back ");
+-	out_dec(nvt_diag.sram_match);
+-	out("/");
+-	out_dec(nvt_diag.sram_total);
+-	out(" bytes as sent (first ");
+-	out_hex(nvt_diag.sram0[0]);
+-	out(" ");
+-	out_hex(nvt_diag.sram0[1]);
+-	out(" ");
+-	out_hex(nvt_diag.sram0[2]);
+-	out(" ");
+-	out_hex(nvt_diag.sram0[3]);
+-	out(", image ");
+-	out_hex(nvt_fw[nvt_part[0].bin]);
+-	out(" ");
+-	out_hex(nvt_fw[nvt_part[0].bin + 1]);
+-	out("), BLD_CRC_EN ");
+-	out_hex(nvt_diag.bld_before);
+-	out(" -> ");
+-	out_hex(nvt_diag.bld_after);
+-	out(", 0xAE ack after ");
+-	out_dec(nvt_diag.crc_ack_tries);
+-	out(" (");
+-	out_hex(nvt_diag.crc_ack_val);
+-	out("), state ");
+-	out_hex(nvt_diag.state_last);
+-	out("\ntouch: hw CRC ILM ");
+-	out_hex(nvt_diag.r_ilm);
+-	out(" want ");
+-	out_hex(nvt_part[0].crc);
+-	out(", DLM ");
+-	out_hex(nvt_diag.r_dlm);
+-	out(" want ");
+-	out_hex(nvt_part[1].crc);
+-	out(", DMA_CRC_FLAG ");
+-	out_hex(nvt_diag.dma_flag);
+-	out("\n");
+-	out("touch: Novatek NT36525B, firmware ");
+-	out_hex(info.ver);
+-	out("/");
+-	out_hex(info.ver_bar);
+-	out(", reset state ");
+-	out_hex(info.reset_state);
+-	out(", pid ");
+-	out_hex(info.pid);
+-	out("\n");
+-	if (!up) {
+-		out("touch: the chip did not take its firmware; the screen will not answer\n");
+-		return;
+-	}
+-	out("touch: up, panel ");
+-	out_dec(info.max_x);
+-	out("x");
+-	out_dec(info.max_y);
+-	out(", sensors ");
+-	out_dec(info.x_num);
+-	out("x");
+-	out_dec(info.y_num);
+-	out(", type ");
+-	out_hex(info.type);
+-	out("\n");
++	nvt_hw_init();
++	dbg_delay_ms(10);
++	/* Wake from sleep if TWRP/Android left fw running in 0x11 sleep mode */
++	(void)nvt_write8(NVT_EVENT_BUF | NVT_HOST_CMD, 0x13u);
++	dbg_delay_ms(15);
++	(void)nvt_read(NVT_EVENT_BUF | NVT_FWINFO, info, 8);
++	(void)nvt_read(NVT_EVENT_BUF | NVT_RESET_COMPLETE, &rst, 1);
++	int fw_ok = ((uint8_t)(info[0] + info[1]) == 0xffu) && info[0] != 0;
++	if (!fw_ok) {
++		(void)nvt_bring_up(&ni);
++		/* REMOVED 0x13: on RMX2001 NT36672C_NF, 0x13 is CMD_OPEN_BLACK_GESTURE! */
++		(void)nvt_read(NVT_EVENT_BUF | NVT_FWINFO, info, 8);
++		(void)nvt_read(NVT_EVENT_BUF | NVT_RESET_COMPLETE, &rst, 1);
++	}
++	out("touch: fw="); out_hex(info[0]); out("/"); out_hex(info[1]);
++	out(" rst="); out_hex(rst);
++	out(" "); out_dec(((uint32_t)info[4] << 8) | info[5]);
++	out("x"); out_dec(((uint32_t)info[6] << 8) | info[7]); out("\n");
+ }
+ 
+ /* ---- the big cores' clock ---- */
+@@ -2487,19 +2482,15 @@
+ 	 * place to do it from: it would have to carry those hundred kilobytes itself, and it comes
+ 	 * up long after the chip has forgotten them.
+ 	 */
+-	/* Stage 3A: skip MT6768 NT36525B touch upload */
++	nvt_touch_bring_up();
+ 	/* Stage 3A: keep LK clocks on MT6785T */
+-	/*
+-	 * Nothing of ours is left on the panel: iOS paints only what it draws, and where it does not
+-	 * reach, what LK wrote there stays -- its "Orange State: your device has been unlocked"
+-	 * showed through the home screen.
+-	 */
++	out("Jumping to XNU...\n");
++	/* Clear the entire panel (including top/bottom bars) right before entering XNU. */
+ 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
+ 	for (uint64_t at = fb_base; at < fb_base + (uint64_t)PANEL_H * fb_pitch; at += 64) {
+ 		__asm__ volatile("dc cvac, %0" : : "r"(at));
+ 	}
+ 	__asm__ volatile("dsb sy");
+-	out("Jumping to XNU...\n");
+ 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
+ 	__builtin_unreachable();
+ }

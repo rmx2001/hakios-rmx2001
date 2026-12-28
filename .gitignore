@@ -1,0 +1,23 @@
+# Build outputs
+*.o
+*.bin
+*.elf
+*.img
+*.apfs
+*.dylib
+*.ipsw
+*.gz
+*.tar.*
+*.zip
+
+# Proprietary / device-specific generated headers
+mtkloader/nvtfw.h
+mtkloader/nvtfw*.h
+mtkloader/begonia_extents.h
+*.bak
+*.orig
+
+# Logs & temp
+*.log
+__pycache__/
+.DS_Store

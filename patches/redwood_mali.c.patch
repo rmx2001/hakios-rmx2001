@@ -1,0 +1,215 @@
+--- /root/hakios-rmx2001/hakios-rmx2042/third_party/hakios-lancelot/xnu-src/xnu-8796.121.2/bsd/dev/redwood_mali.c.orig	2026-12-27 18:23:17.188646459 +0530
++++ /root/hakios-rmx2001/hakios-rmx2042/third_party/hakios-lancelot/xnu-src/xnu-8796.121.2/bsd/dev/redwood_mali.c	2026-12-27 20:59:58.649349870 +0530
+@@ -43,7 +43,7 @@
+ #define TOPCKGEN_PHYS   0x10000000
+ #define INFRACFG_PHYS   0x10001000
+ #define SPM_PHYS        0x10006000
+-#define MFGCFG_PHYS     0x13000000
++#define MFGCFG_PHYS     0x13fbf000 /* MT6785 RMX2001 */
+ #define MALI_PHYS       0x13040000
+ 
+ SYSCTL_DECL(_kern_redwood);
+@@ -295,8 +295,8 @@
+ 
+ /* ---- power ---- */
+ 
+-#define PWR_STATUS      0x180
+-#define PWR_STATUS_2ND  0x184
++#define PWR_STATUS      0x160 /* MT6785 RMX2001 (begonia_mali_probe.c) */
++#define PWR_STATUS_2ND  0x164
+ #define PWR_RST_B       (1u << 0)
+ #define PWR_ISO         (1u << 1)
+ #define PWR_ON          (1u << 2)
+@@ -308,12 +308,14 @@
+ static const struct {
+ 	const char *name;
+ 	uint32_t con, status;
+-	bool sram;
+-} domains[4] = {
+-	{ "MFG_ASYNC", 0x334, 1u << 14, false },
+-	{ "MFG", 0x338, 1u << 11, true },
+-	{ "MFG_CORE0", 0x34c, 1u << 12, true },
+-	{ "MFG_CORE1", 0x310, 1u << 13, true },
++	unsigned srams;
++} domains[6] = {
++	{ "MFG_ASYNC", 0x328, 1u << 4,  0 },
++	{ "MFG",       0x32c, 1u << 7,  2 },
++	{ "MFG_CORE0", 0x330, 1u << 20, 1 },
++	{ "MFG_CORE1", 0x334, 1u << 22, 1 },
++	{ "MFG_CORE2", 0x338, 1u << 23, 1 },
++	{ "MFG_CORE3", 0x350, 1u << 13, 1 },
+ };
+ 
+ static bool
+@@ -329,9 +331,11 @@
+ 	wr(spm, con, rd(spm, con) & ~PWR_CLK_DIS);
+ 	wr(spm, con, rd(spm, con) & ~PWR_ISO);
+ 	wr(spm, con, rd(spm, con) | PWR_RST_B);
+-	if (domains[i].sram) {
+-		wr(spm, con, rd(spm, con) & ~PWR_SRAM_PDN);
+-		return wait_for(spm, con, PWR_SRAM_ACK, 0, 20);
++	for (unsigned s = 0; s < domains[i].srams; s++) {
++		wr(spm, con, rd(spm, con) & ~(1u << (8u + s)));
++		if (!wait_for(spm, con, 1u << (12u + s), 0, 20)) {
++			return false;
++		}
+ 	}
+ 	return true;
+ }
+@@ -413,6 +417,7 @@
+ 
+ 	FlushPoC_DcacheRegion(page, PAGE_SIZE);
+ 	ok = *target == 0xc0ffee01u;
++	redwood_keep("mali-job: %s irq=%#x st=%#x mmu=%#x js=%#x w=%#x", what, rd(mali, JOB_INT_RAWSTAT), rd(mali, JS1 + JS_STATUS), rd(mali, AS0 + AS_FAULTSTATUS), job[0], *target);
+ 	printf("mali: %s: interrupts %#x, slot status %#x, MMU fault %#x, job status %#x, the word %#x%s\n", what,
+ 	    rd(mali, JOB_INT_RAWSTAT), rd(mali, JS1 + JS_STATUS), rd(mali, AS0 + AS_FAULTSTATUS), job[0], *target,
+ 	    ok ? " -- the GPU ran it" : " -- NOT WRITTEN");
+@@ -448,8 +453,8 @@
+ #define PTE_SH_INNER        (3ull << 8)
+ #define PTE_AP_RW           (1ull << 6)
+ #define PTE_ADDRESS         0x0000fffffffff000ull
+-#define TRANSCFG_WALK_WB    (6u | (20u << 6) | (2u << 24) | (1u << 30))  /* 55 - 35 address bits; walks write-back */
+-#define TRANSCFG_WALK_NC    (6u | (20u << 6) | (1u << 24))              /* ... walks not cached */
++#define TRANSCFG_WALK_WB    (6u | (7u << 6) | (2u << 24) | (1u << 30))   /* MT6785 G76 48-bit VA, 4 levels */
++#define TRANSCFG_WALK_NC    (6u | (7u << 6) | (1u << 24))               /* ... walks not cached */
+ /*
+  * Boot-arg mali_fastmap (1 unless =0): the GPU walks its tables without caching them, so an entry
+  * the processor has written (and flushed to memory) is what the next walk reads -- and a buffer
+@@ -499,15 +504,17 @@
+ static bool
+ map_page(uint64_t gpu, uint64_t phys)
+ {
+-	uint64_t *middle, *bottom, *entry;
++	uint64_t *l1, *l2, *l3, *entry;
+ 
+ 	if (pt_top == NULL && (pt_top = pt_page(&pt_top_phys)) == NULL) {
+ 		return false;
+ 	}
+-	if ((middle = pt_below(&pt_top[(gpu >> 30) & 31])) == NULL || (bottom = pt_below(&middle[(gpu >> 21) & 511])) == NULL) {
++	if ((l1 = pt_below(&pt_top[(gpu >> 39) & 511])) == NULL ||
++	    (l2 = pt_below(&l1[(gpu >> 30) & 511])) == NULL ||
++	    (l3 = pt_below(&l2[(gpu >> 21) & 511])) == NULL) {
+ 		return false;
+ 	}
+-	entry = &bottom[(gpu >> 12) & 511];
++	entry = &l3[(gpu >> 12) & 511];
+ 	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
+ 	FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
+ 	return true;
+@@ -555,18 +562,36 @@
+ 	infracfg = ml_io_map(INFRACFG_PHYS, 0x1000);
+ 	spm = ml_io_map(SPM_PHYS, 0x1000);
+ 
+-	/* 1: the clock; 2: power */
+-	wr(topckgen, 0x58, 3u | (1u << 7));     /* CLK_CFG_1_CLR: mfg_sel's source and its gate */
+-	wr(topckgen, 0x54, 2u);                 /* CLK_CFG_1_SET: syspll_d3 */
++	/* 1: MT6785 bus-protection normalize, MFG clock (270MHz MFGPLL), SPM key; 2: 6 MFG domains */
++	const uint32_t mfg_mask = (1u << 4) | (1u << 7) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 13);
++	if (!((rd(spm, PWR_STATUS) | rd(spm, PWR_STATUS_2ND)) & mfg_mask)) {
++		wr(infracfg, 0x2a8, 7u << 19);
++		(void)wait_for(infracfg, 0x258, 7u << 19, 7u << 19, 20);
++		wr(infracfg, 0x2a0, 3u << 21);
++		(void)wait_for(infracfg, 0x228, 3u << 21, 3u << 21, 20);
++	}
++	wr(topckgen, 0x58, (3u << 16) | (1u << 23)); /* CLK_CFG_3_CLR: mfg_sel */
++	wr(topckgen, 0x54, 1u << 16);                /* parent 1: MFGPLL (safe 270MHz) */
++	wr(topckgen, 0x04, 1u << 14);                /* CLK_CFG_UPDATE */
++	printf("mali: MT6785 CLK_CFG_3=%#x SPM=%#x/%#x\n", rd(topckgen, 0x50), rd(spm, PWR_STATUS), rd(spm, PWR_STATUS_2ND));
++	wr(spm, 0, 0x0b160001u);                     /* SPM power register key */
+ 	reached = 1;
+-	for (unsigned i = 0; i < 4; i++) {
++	for (unsigned i = 0; i < 6; i++) {
+ 		if (!domain_on(i)) {
+-			printf("mali: power domain %s did not come up (status %#x)\n", domains[i].name, rd(spm, PWR_STATUS));
++			redwood_keep("mali-err: dom %s st=%#x/%#x", domains[i].name, rd(spm, PWR_STATUS), rd(spm, PWR_STATUS_2ND));
++			printf("mali: power domain %s did not come up (status %#x/%#x)\n",
++			    domains[i].name, rd(spm, PWR_STATUS), rd(spm, PWR_STATUS_2ND));
+ 			return;
+ 		}
+ 		if (i == 1) {
+-			wr(infracfg, 0x2a4, (1u << 21) | (1u << 22));   /* bus protection, released */
+-			wr(infracfg, 0x2a4, 1u << 25);
++			wr(infracfg, 0x2a4, 3u << 21);
++			wr(infracfg, 0x2ac, 7u << 19);
++			if (!wait_for(infracfg, 0x228, 3u << 21, 0, 20) ||
++			    !wait_for(infracfg, 0x258, 7u << 19, 0, 20)) {
++				redwood_keep("mali-err: busprot timeout %#x/%#x", rd(infracfg, 0x228), rd(infracfg, 0x258));
++				printf("mali: MT6785 MFG bus protection clear timeout\n");
++				return;
++			}
+ 		}
+ 	}
+ 	reached = 2;
+@@ -586,21 +611,25 @@
+ 	wr(mali, GPU_INT_CLEAR, 0xffffffffu);
+ 	wr(mali, GPU_CMD, 1);                   /* soft reset */
+ 	if (!wait_for(mali, GPU_INT_RAWSTAT, IRQ_RESET_COMPLETED, IRQ_RESET_COMPLETED, 100)) {
++		redwood_keep("mali-err: reset fail id=%#x raw=%#x", gpu_id, rd(mali, GPU_INT_RAWSTAT));
+ 		printf("mali: GPU_ID %#x, but it did not finish its reset\n", gpu_id);
+ 		return;
+ 	}
+ 	wr(mali, GPU_INT_CLEAR, 0xffffffffu);
++	wr(mali, 0xf04, rd(mali, 0xf04) | (1u << 17));
++	wr(mali, 0xf00, (rd(mali, 0xf00) & ~(0x3fu << 16)) | (15u << 16));
+ 	wr(mali, L2_PWRON, l2);
+ 	wr(mali, TILER_PWRON, tiler);
+ 	wr(mali, SHADER_PWRON, shaders);
+ 	if (!wait_for(mali, L2_READY, l2, l2, 50) || !wait_for(mali, TILER_READY, tiler, tiler, 50) ||
+ 	    !wait_for(mali, SHADER_READY, shaders, shaders, 50)) {
++		redwood_keep("mali-err: core pwr l2=%#x t=%#x s=%#x", rd(mali, L2_READY), rd(mali, TILER_READY), rd(mali, SHADER_READY));
+ 		printf("mali: GPU_ID %#x, but its cores did not all power up (shaders ready %#x)\n", gpu_id,
+ 		    rd(mali, SHADER_READY));
+ 		return;
+ 	}
+ 	reached = 4;
+-	printf("mali: GPU_ID %#x (Mali-G52 r%up%u), shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
++	printf("mali: GPU_ID %#x (Mali-G76 MC4 r%up%u), shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
+ 	    (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, shaders, tiler, l2);
+ 
+ 	/* 5: something for it to do */
+@@ -831,6 +860,15 @@
+ 	case 40:                                /* AFBC_FEATURES: not on this GPU */
+ 		*value = 0;
+ 		return true;
++	case 41: {
++		uint32_t hi, lo, next;
++		do { hi = rd(mali, 0x9c); lo = rd(mali, 0x98); next = rd(mali, 0x9c); } while (hi != next);
++		*value = ((uint64_t)hi << 32) | lo;
++		return true;
++	}
++	case 42:
++		*value = 13000000ull;
++		return true;
+ 	default:
+ 		if (which >= 22 && which <= 37) {
+ 			*value = rd(mali, 0x0c0 + (which - 22) * 4);
+@@ -876,11 +914,15 @@
+ 		}
+ 	}
+ 	for (uint64_t at = gpu; at < gpu + size; at += 4096) {        /* the GPU's pages, not the kernel's 16 KB */
+-		uint64_t *entry = &pt_top[(at >> 30) & 31];
++		uint64_t *entry = &pt_top[(at >> 39) & 511];
+ 
+ 		if (!(*entry & 1)) {
+ 			continue;
+ 		}
++		entry = &((uint64_t *)phystokv(*entry & PTE_ADDRESS))[(at >> 30) & 511];
++		if (!(*entry & 1)) {
++			continue;
++		}
+ 		entry = &((uint64_t *)phystokv(*entry & PTE_ADDRESS))[(at >> 21) & 511];
+ 		if (!(*entry & 1)) {
+ 			continue;
+@@ -1152,10 +1194,11 @@
+ mali_thread(__unused void *parameter, __unused wait_result_t result)
+ {
+ 	mali_up();
+-	printf("mali: came up to step %u of 6\n", reached);
++	redwood_keep("mali: step %u/6 id=%#x sh=%#x mmu=%#x", reached, gpu_id, shader_mask, mali ? rd(mali, 0x018) : 0);
+ 	if (reached >= 6) {
+ 		RedwoodMaliStart();             /* programs can have it now (iokit/Kernel/RedwoodMali.cpp) */
+ 	}
++	for (int n = 0; n < 4; n++) { delay_for_interval(10u, NSEC_PER_SEC); redwood_keep("mali-rt: step=%u c=%u b=%u sub=%u fail=%u show=%u", reached, gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown); }
+ 	for (;;) {
+ 		delay(60 * 1000 * 1000);
+ 		printf("mali: step %u of 6; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), %u pictures shown\n",
