@@ -18,7 +18,7 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/_ci/theos
       BASE_SHA: 1e2721dce6f0000551252e2255b482ad14493769
-      CACHE_VER: v1
+      CACHE_VER: v2
 
     steps:
       - name: Checkout rmx2001/hakios-rmx2001
@@ -58,12 +58,12 @@ jobs:
           tar -xJf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
           rm -f "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
 
-          echo "Downloading Linux iOS cctools/clang toolchain..."
-          curl -fL --retry 3 -sS -o "$RUNNER_TEMP/toolchain.tar.lzma" \
-            "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+          echo "Downloading Linux iOS cctools/clang toolchain (modern L1ghtmann build)..."
+          curl -fL --retry 3 -sS -o "$RUNNER_TEMP/toolchain.tar.xz" \
+            "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz"
           mkdir -p "$RUNNER_TEMP/tc"
-          tar --lzma -xf "$RUNNER_TEMP/toolchain.tar.lzma" -C "$RUNNER_TEMP/tc"
-          rm -f "$RUNNER_TEMP/toolchain.tar.lzma"
+          tar -xJf "$RUNNER_TEMP/toolchain.tar.xz" -C "$RUNNER_TEMP/tc"
+          rm -f "$RUNNER_TEMP/toolchain.tar.xz"
           LD_PATH="$(find "$RUNNER_TEMP/tc" -type f -name ld | head -n 1)"
           TC_DIR="$(dirname "$(dirname "$LD_PATH")")"
           echo "Found toolchain root: $TC_DIR"
