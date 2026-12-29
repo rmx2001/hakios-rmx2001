@@ -14,7 +14,7 @@
 
 *Boots directly to the iOS 16.5 SpringBoard home screen on real hardware — zero wipe, zero repartitioning, with an interactive Android / iOS / Recovery / Fastboot boot selector.*
 
-**[⬇ Download Latest Release (`v0.1.0-alpha`)](https://github.com/itzlalpekhlua/hakios-rmx2001/releases/latest)** — flash `DualCore-v21-RMX2001-AnyKernel.zip` in TWRP on **any** RMX2001 ROM/kernel (keeps your own Android kernel, ramdisk, and dtb!).
+**[⬇ Download Latest Release (`v0.1.0-alpha`)](https://github.com/rmx2001/hakios-rmx2001/releases/latest)** — flash `DualCore-v21-RMX2001-AnyKernel.zip` in TWRP on **any** RMX2001 ROM/kernel (keeps your own Android kernel, ramdisk, and dtb!).
 
 </div>
 
@@ -81,7 +81,7 @@ Requires a connected Android device with **USB debugging** and a **root shell** 
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/itzlalpekhlua/hakios-rmx2001/main/tools/setup-ios165/setup-ios165.ps1 -OutFile setup-ios165.ps1
+irm https://raw.githubusercontent.com/rmx2001/hakios-rmx2001/main/tools/setup-ios165/setup-ios165.ps1 -OutFile setup-ios165.ps1
 .\setup-ios165.ps1
 # With an already-built system.apfs (+ optional my_custom firmware staging):
 .\setup-ios165.ps1 -SystemApfs .\system.apfs -StageMyCustom
@@ -89,7 +89,7 @@ irm https://raw.githubusercontent.com/itzlalpekhlua/hakios-rmx2001/main/tools/se
 
 **Linux / macOS:**
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/itzlalpekhlua/hakios-rmx2001/main/tools/setup-ios165/setup-ios165.sh
+curl -fsSLO https://raw.githubusercontent.com/rmx2001/hakios-rmx2001/main/tools/setup-ios165/setup-ios165.sh
 chmod +x setup-ios165.sh
 ./setup-ios165.sh
 # With an already-built system.apfs (+ optional my_custom firmware staging):
