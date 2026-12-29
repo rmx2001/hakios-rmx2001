@@ -93,6 +93,19 @@ static const uint8_t *ep0_buf;
 static uint32_t ep0_len;
 static int ep0_need_dataend, ep0_in_active;
 
+extern bool RedwoodFramebufferGrab565(uint16_t *out, uint32_t out_w, uint32_t out_h);
+
+#define SNAP_W 540u
+#define SNAP_H 1200u
+static volatile int g_snap_req;
+static uint16_t g_snap_px[SNAP_W * SNAP_H];
+
+void
+redwood_usbserial_snap_request(void)
+{
+	__atomic_store_n(&g_snap_req, 1, __ATOMIC_RELEASE);
+}
+
 static const uint8_t dev_desc[18] = {
 	18, 0x01, 0x00, 0x02, 0x02, 0x02, 0x00, 64,
 	0x09, 0x12, 0x01, 0xdc, 0x00, 0x01, 1, 2, 3, 1
@@ -408,10 +421,153 @@ usb_poll_once(void)
 		uint32_t rxcsr = rd(u3, U3_RXCSR0(1u));
 		if (rxcsr & U3_RX_RXPKTRDY) {
 			uint32_t n = (rd(u3, U3_RXCSR3(1u)) >> 16) & 0x7ffu;
-			if (n) fifo_read(1u, NULL, n);
+			uint8_t rxb[64];
+			while (n > 0u) {
+				uint32_t c = n > sizeof(rxb) ? (uint32_t)sizeof(rxb) : n;
+				fifo_read(1u, rxb, c);
+				for (uint32_t k = 0; k < c; k++) {
+					if (rxb[k] == 'S' || rxb[k] == 's') {
+						g_snap_req = 1;
+					}
+				}
+				n -= c;
+			}
 			wr(u3, U3_RXCSR0(1u), (rxcsr & ~U3_RX_SENTSTALL) | U3_RX_RXPKTRDY);
 		}
 	}
+}
+
+static void
+usb_send_raw_blocking(const uint8_t *data, uint32_t len)
+{
+	uint32_t off = 0;
+	while (off < len && configured) {
+		usb_poll_once();
+		uint32_t txcsr = rd(u3, U3_TXCSR0(1u));
+		if (!(txcsr & U3_TX_TXPKTRDY) && (txcsr & U3_TX_FIFOEMPTY)) {
+			uint32_t maxp = is_hs ? 512u : 64u;
+			uint32_t chunk = (len - off) > maxp ? maxp : (len - off);
+			fifo_write(1u, data + off, chunk);
+			wr(u3, U3_TXCSR0(1u), (rd(u3, U3_TXCSR0(1u)) & ~U3_TX_SENTSTALL) | U3_TX_TXPKTRDY);
+			off += chunk;
+		} else {
+			delay(25);
+		}
+	}
+}
+
+static void
+send_snapshot_565(void)
+{
+	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	static const char hdr[] = "\r\n@@SNAP_BEGIN 540 1200 RLE565@@\r\n";
+	static const char ftr[] = "\r\n@@SNAP_END@@\r\n";
+	static const char fail[] = "\r\n@@SNAP_FAIL@@\r\n";
+
+	if (!RedwoodFramebufferGrab565(g_snap_px, SNAP_W, SNAP_H)) {
+		usb_send_raw_blocking((const uint8_t *)fail, (uint32_t)sizeof(fail) - 1u);
+		return;
+	}
+	usb_send_raw_blocking((const uint8_t *)hdr, (uint32_t)sizeof(hdr) - 1u);
+
+	/* Stream RLE565 -> base64 in 512-byte USB HS bursts with zero heap allocation */
+	uint8_t out_buf[512];
+	uint32_t out_n = 0;
+	uint8_t b3[3];
+	uint32_t b3_n = 0;
+	uint32_t line_n = 0;
+
+	const uint32_t total = SNAP_W * SNAP_H;
+	uint32_t i = 0;
+	while (i < total && configured) {
+		/* Measure run of identical pixels */
+		uint16_t p = g_snap_px[i];
+		uint32_t run = 1u;
+		while (i + run < total && run < 32767u && g_snap_px[i + run] == p) {
+			run++;
+		}
+		uint8_t bytes[4];
+		uint32_t bn = 0;
+		uint16_t tok;
+		if (run >= 2u) {
+			tok = (uint16_t)(0x8000u | run);
+			bytes[0] = (uint8_t)(tok & 0xffu);
+			bytes[1] = (uint8_t)(tok >> 8);
+			bytes[2] = (uint8_t)(p & 0xffu);
+			bytes[3] = (uint8_t)(p >> 8);
+			bn = 4u;
+			i += run;
+			for (uint32_t k = 0; k < bn; k++) {
+				b3[b3_n++] = bytes[k];
+				if (b3_n == 3u) {
+					if (out_n + 6u > sizeof(out_buf)) {
+						usb_send_raw_blocking(out_buf, out_n);
+						out_n = 0;
+					}
+					out_buf[out_n++] = (uint8_t)b64[b3[0] >> 2];
+					out_buf[out_n++] = (uint8_t)b64[((b3[0] & 3u) << 4) | (b3[1] >> 4)];
+					out_buf[out_n++] = (uint8_t)b64[((b3[1] & 15u) << 2) | (b3[2] >> 6)];
+					out_buf[out_n++] = (uint8_t)b64[b3[2] & 63u];
+					b3_n = 0;
+					line_n += 4u;
+					if (line_n >= 76u) {
+						out_buf[out_n++] = '\r';
+						out_buf[out_n++] = '\n';
+						line_n = 0;
+					}
+				}
+			}
+		} else {
+			/* Literal packet: count up to 128 differing pixels */
+			uint32_t lit = 1u;
+			while (i + lit < total && lit < 128u) {
+				if (i + lit + 1u < total && g_snap_px[i + lit] == g_snap_px[i + lit + 1u]) {
+					break;
+				}
+				lit++;
+			}
+			uint8_t hdr2[2] = { (uint8_t)(lit & 0xffu), (uint8_t)(lit >> 8) };
+			for (uint32_t k = 0; k < 2u + lit * 2u; k++) {
+				uint8_t val = (k < 2u) ? hdr2[k] :
+				    (((k - 2u) & 1u) == 0u ? (uint8_t)(g_snap_px[i + (k - 2u) / 2u] & 0xffu) :
+				                             (uint8_t)(g_snap_px[i + (k - 2u) / 2u] >> 8));
+				b3[b3_n++] = val;
+				if (b3_n == 3u) {
+					if (out_n + 6u > sizeof(out_buf)) {
+						usb_send_raw_blocking(out_buf, out_n);
+						out_n = 0;
+					}
+					out_buf[out_n++] = (uint8_t)b64[b3[0] >> 2];
+					out_buf[out_n++] = (uint8_t)b64[((b3[0] & 3u) << 4) | (b3[1] >> 4)];
+					out_buf[out_n++] = (uint8_t)b64[((b3[1] & 15u) << 2) | (b3[2] >> 6)];
+					out_buf[out_n++] = (uint8_t)b64[b3[2] & 63u];
+					b3_n = 0;
+					line_n += 4u;
+					if (line_n >= 76u) {
+						out_buf[out_n++] = '\r';
+						out_buf[out_n++] = '\n';
+						line_n = 0;
+					}
+				}
+			}
+			i += lit;
+		}
+	}
+	if (b3_n > 0u) {
+		if (out_n + 8u > sizeof(out_buf)) {
+			usb_send_raw_blocking(out_buf, out_n);
+			out_n = 0;
+		}
+		uint8_t a = b3[0], b = (b3_n > 1u) ? b3[1] : 0u;
+		out_buf[out_n++] = (uint8_t)b64[a >> 2];
+		out_buf[out_n++] = (uint8_t)b64[((a & 3u) << 4) | (b >> 4)];
+		out_buf[out_n++] = (b3_n > 1u) ? (uint8_t)b64[(b & 15u) << 2] : (uint8_t)'=';
+		out_buf[out_n++] = (uint8_t)'=';
+	}
+	if (out_n > 0u) {
+		usb_send_raw_blocking(out_buf, out_n);
+	}
+	usb_send_raw_blocking((const uint8_t *)ftr, (uint32_t)sizeof(ftr) - 1u);
 }
 
 static void
@@ -440,6 +596,9 @@ usb_serial_thread(__unused void *param, __unused wait_result_t wr_)
 				banner_sent = 1;
 				uint32_t h = __atomic_load_n(&usb_tap_head, __ATOMIC_ACQUIRE);
 				tail = h > USB_TAP_SIZE ? h - USB_TAP_SIZE : 0u;
+			} else if (__atomic_exchange_n(&g_snap_req, 0, __ATOMIC_ACQ_REL)) {
+				send_snapshot_565();
+				continue;
 			} else {
 				uint32_t h = __atomic_load_n(&usb_tap_head, __ATOMIC_ACQUIRE);
 				if (h - tail > USB_TAP_SIZE) {
