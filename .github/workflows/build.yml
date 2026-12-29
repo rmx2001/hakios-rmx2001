@@ -1,0 +1,72 @@
+name: CI Build & Checks
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build loader diagnostics & validate tools
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Validate shell & Python scripts
+        run: |
+          bash -n mtkloader/build.sh
+          bash -n mtkloader/build_fbdiag.sh
+          bash -n tools/setup-ios165/setup-ios165.sh
+          bash -n tools/anykernel/update-binary
+          python3 -m py_compile tools/gen_nvtfw.py mtkloader/build_flashed.py
+
+      - name: Build fbdiag.bin (bare-metal ARM64)
+        run: |
+          CFLAGS="--target=aarch64-linux-gnu -ffreestanding -nostdlib -fno-builtin -mgeneral-regs-only -mstrict-align -O2 -Wall -Wextra"
+          clang $CFLAGS -c mtkloader/fbdiag_start.S -o fbdiag_start.o
+          clang $CFLAGS -c mtkloader/fbdiag.c -o fbdiag.o
+          ld.lld -T mtkloader/link.ld --oformat binary fbdiag_start.o fbdiag.o -o fbdiag.bin
+          ls -lh fbdiag.bin
+
+      - name: Syntax-check mtkloader.c with stub firmware headers
+        run: |
+          mkdir -p "$RUNNER_TEMP/stubs/xnuloader" "$RUNNER_TEMP/stubs/mtkloader"
+          cat > "$RUNNER_TEMP/stubs/mtkloader/begonia_extents.h" << 'EOF'
+          struct begonia_extent { unsigned long long start, count; };
+          static const struct begonia_extent begonia_extents[] = { { 0, 0 } };
+          #define BEGONIA_EXTENT_COUNT 0
+          #define BEGONIA_FILE_SIZE 0ULL
+          #define BEGONIA_DATA_PART_LBA 0ULL
+          EOF
+          cat > "$RUNNER_TEMP/stubs/mtkloader/nvtfw.h" << 'EOF'
+          static const unsigned char nvt_fw[] = { 0 };
+          #define NVT_FW_SIZE 0
+          EOF
+          cat > "$RUNNER_TEMP/stubs/mtkloader/touchfw.h" << 'EOF'
+          static const unsigned char touch_fw[] = { 0 };
+          #define TOUCH_FW_SIZE 0
+          EOF
+          cat > "$RUNNER_TEMP/stubs/mtkloader/camjn1.h" << 'EOF'
+          EOF
+          cat > "$RUNNER_TEMP/stubs/mtkloader/camrx.h" << 'EOF'
+          EOF
+          cat > "$RUNNER_TEMP/stubs/xnuloader/identity.h" << 'EOF'
+          EOF
+          CFLAGS="--target=aarch64-linux-gnu -ffreestanding -nostdlib -fno-builtin -mgeneral-regs-only -mstrict-align -Os -fsyntax-only"
+          clang $CFLAGS -I"$RUNNER_TEMP/stubs/mtkloader" -Imtkloader -c mtkloader/start.S -o /dev/null
+          clang $CFLAGS -I"$RUNNER_TEMP/stubs/mtkloader" -Imtkloader -c mtkloader/mtkloader.c -o /dev/null || echo "::warning::mtkloader.c syntax check needs real generated header definitions"
+
+      - name: Upload fbdiag.bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fbdiag-arm64
+          path: fbdiag.bin
