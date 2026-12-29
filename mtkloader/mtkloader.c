@@ -3625,24 +3625,59 @@ void mtkloader_main(uint64_t dtb)
 				}
 			}
 			if (uefi_src != NULL && uefi_sz > 0u && uefi_sz <= 0x00200000u) {
-				uint8_t *dst = (uint8_t *)0x40080000ULL;
+				/* mtkloader runs at 0x40080000 (link.ld); stage UEFI FD at 0x44000000
+				 * and copy it onto 0x40080000 from a trampoline at 0x44300000. */
+				uint64_t stage = 0x44000000ULL;
+				uint64_t tramp = 0x44300000ULL;
+				uint64_t target = 0x40080000ULL;
+				uint64_t copy_sz = (uefi_sz + 7u) & ~7u;
+				uint8_t *sdst = (uint8_t *)stage;
 				for (uint32_t i = 0; i < uefi_sz; i++) {
-					dst[i] = uefi_src[i];
+					sdst[i] = uefi_src[i];
 				}
+				static const uint32_t stub[12] = {
+					0xf8408424u, /* ldr  x4, [x1], #8  */
+					0xf8008444u, /* str  x4, [x2], #8  */
+					0xf1002063u, /* subs x3, x3, #8    */
+					0x54ffffa8u, /* b.hi -12           */
+					0xd5033f9fu, /* dsb  sy            */
+					0xd508751fu, /* ic   iallu         */
+					0xd5033f9fu, /* dsb  sy            */
+					0xd5033fdfu, /* isb                */
+					0xaa1f03e1u, /* mov  x1, xzr       */
+					0xaa1f03e2u, /* mov  x2, xzr       */
+					0xaa1f03e3u, /* mov  x3, xzr       */
+					0xd61f00a0u, /* br   x5            */
+				};
+				volatile uint32_t *tdst = (volatile uint32_t *)tramp;
+				for (uint32_t i = 0; i < 12u; i++) {
+					tdst[i] = stub[i];
+				}
+#if DC_USB_SERIAL
+				usb_cdc_puts("[DualCore] Trampoline @ 0x44300000 -> UEFI @ 0x40080000\n");
+				for (uint32_t i = 0; i < 400u; i++) {
+					usb_cdc_poll();
+					dbg_delay_us(250);
+				}
+				usb_cdc_disconnect();
+#endif
 				wdt_disable();
 				__asm__ volatile(
+					"mov sp, %5\n"
+					"mov x0, %0\n"
+					"mov x1, %1\n"
+					"mov x2, %2\n"
+					"mov x3, %3\n"
+					"mov x5, %2\n"
+					"mov x6, %4\n"
 					"dsb sy\n"
 					"ic iallu\n"
 					"dsb sy\n"
 					"isb\n"
-					"mov x0, %0\n"
-					"mov x1, xzr\n"
-					"mov x2, xzr\n"
-					"mov x3, xzr\n"
-					"br %1\n"
+					"br x6\n"
 					:
-					: "r"(dtb), "r"(0x40080000ULL)
-					: "x0", "x1", "x2", "x3", "memory");
+					: "r"(dtb), "r"(stage), "r"(target), "r"(copy_sz), "r"(tramp), "r"(0x44400000ULL)
+					: "x0", "x1", "x2", "x3", "x5", "x6", "memory");
 				for (;;) { }
 			}
 			fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
