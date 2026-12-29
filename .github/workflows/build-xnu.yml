@@ -1,0 +1,147 @@
+name: Build XNU Kernel (RMX2001)
+
+on:
+  workflow_dispatch:
+    inputs:
+      clean_cache:
+        description: "Ignore cache and rebuild deps from scratch"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-xnu:
+    name: Build mach.development.bcm2837
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      THEOS: ${{ github.workspace }}/_ci/theos
+      BASE_SHA: 1e2721dce6f0000551252e2255b482ad14493769
+      CACHE_VER: v1
+
+    steps:
+      - name: Checkout rmx2001/hakios-rmx2001
+        uses: actions/checkout@v4
+
+      - name: Install build packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            git curl tar xz-utils lzma make clang lld llvm \
+            flex bison m4 perl python3 autoconf automake \
+            build-essential libncurses-dev
+
+      - name: Cache Theos toolchain & iOS 16.5 SDK
+        id: cache-theos
+        if: ${{ !inputs.clean_cache }}
+        uses: actions/cache@v4
+        with:
+          path: _ci/theos
+          key: theos-xnu-${{ env.CACHE_VER }}
+
+      - name: Setup Theos Linux toolchain & iPhoneOS16.5.sdk
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$THEOS/sdks" "$THEOS/toolchain/linux"
+          echo "Downloading iPhoneOS16.5.sdk..."
+          curl -fL --retry 3 -sS -o "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" \
+            "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
+          tar -xJf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
+          rm -f "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
+
+          echo "Downloading Linux iOS cctools/clang toolchain..."
+          curl -fL --retry 3 -sS -o "$RUNNER_TEMP/toolchain.tar.lzma" \
+            "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+          mkdir -p "$RUNNER_TEMP/tc"
+          tar --lzma -xf "$RUNNER_TEMP/toolchain.tar.lzma" -C "$RUNNER_TEMP/tc"
+          rm -f "$RUNNER_TEMP/toolchain.tar.lzma"
+          LD_PATH="$(find "$RUNNER_TEMP/tc" -type f -name ld | head -n 1)"
+          TC_DIR="$(dirname "$(dirname "$LD_PATH")")"
+          echo "Found toolchain root: $TC_DIR"
+          mv "$TC_DIR" "$THEOS/toolchain/linux/iphone"
+          rm -rf "$RUNNER_TEMP/tc"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/ld" "$THEOS/sdks/iPhoneOS16.5.sdk/usr/include"
+
+      - name: Cache upstream hakios-lancelot + xnu-deps + xnu-src
+        id: cache-xnu
+        if: ${{ !inputs.clean_cache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            _ci/hakios-rmx2042
+          key: xnu-tree-${{ env.CACHE_VER }}-${{ env.BASE_SHA }}
+
+      - name: Fetch upstream hakios-rmx2042 & build XNU deps (stage1 + apply + stage2)
+        if: steps.cache-xnu.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p _ci/hakios-rmx2042
+          cd _ci/hakios-rmx2042
+          git init -q
+          git remote add origin https://github.com/bn2002/hakios-rmx2042.git
+          git fetch -q --depth 1 origin "$BASE_SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+          L="${{ github.workspace }}/_ci/hakios-rmx2042/third_party/hakios-lancelot"
+          bash "$L/xnu-deps/setup.sh" --stage1
+          bash "$L/xnu/apply.sh"
+          # Ensure stage2 builds against exported headers
+          bash "$L/xnu-deps/setup.sh" --stage2 || (cd "$L/xnu-src/xnu-8796.121.2" && bash "$L/xnu-build.sh" exporthdrs && bash "$L/xnu-deps/setup.sh" --stage2)
+
+      - name: Overlay RMX2001 drivers from this repo
+        run: |
+          L="${{ github.workspace }}/_ci/hakios-rmx2042/third_party/hakios-lancelot"
+          X="$L/xnu-src/xnu-8796.121.2"
+          cp -f xnu-drivers/*.c xnu-drivers/*.h "$X/bsd/dev/"
+          cp -f xnu-drivers/MiniIOMobileFramebuffer.cpp "$X/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
+
+          python3 - <<PY
+          from pathlib import Path
+          x = Path("$X")
+
+          # Register RMX2001 drivers missing from upstream bsd/conf/files
+          conf_p = x / "bsd/conf/files"
+          conf = conf_p.read_text()
+          for entry, anchor in [
+              ("bsd/dev/redwood_usbserial.c\tstandard\n", "bsd/dev/redwood_emmc.c\tstandard\n"),
+              ("bsd/dev/redwood_eccci.c\tstandard\n", "bsd/dev/redwood_scp.c\tstandard\n"),
+              ("bsd/dev/begonia_ufs.c\t\tstandard\n", None),
+          ]:
+              name = entry.split("\t")[0]
+              if name not in conf:
+                  if anchor and anchor in conf:
+                      conf = conf.replace(anchor, anchor + entry, 1)
+                  else:
+                      conf += "\n" + entry
+                  print("Registered:", name)
+          conf_p.write_text(conf)
+
+          # Wire init calls in bsd/dev/redwood_input.c
+          inp_p = x / "bsd/dev/redwood_input.c"
+          inp = inp_p.read_text()
+          if "redwood_usbserial_init();" not in inp:
+              inp = inp.replace("\tredwood_mali_init();\n",
+                                "\textern void redwood_usbserial_init(void);\n\tredwood_usbserial_init();\n\tredwood_mali_init();\n", 1)
+              print("Wired redwood_usbserial_init()")
+          if "redwood_eccci_init();" not in inp:
+              inp = inp.replace("\tredwood_scp_init();\n",
+                                "\tredwood_scp_init();\n\textern void redwood_eccci_init(void);\n\tredwood_eccci_init();\n", 1)
+              print("Wired redwood_eccci_init()")
+          inp_p.write_text(inp)
+          PY
+
+      - name: Build XNU kernel
+        run: |
+          L="${{ github.workspace }}/_ci/hakios-rmx2042/third_party/hakios-lancelot"
+          bash "$L/xnu-build.sh" -j"$(nproc)"
+          OUT="$L/xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+          ls -lh "$OUT"
+          sha256sum "$OUT"
+          cp -f "$OUT" "${{ github.workspace }}/mach.development.bcm2837"
+
+      - name: Upload XNU kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-kernel-rmx2001
+          path: mach.development.bcm2837
+          retention-days: 14
