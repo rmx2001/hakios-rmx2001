@@ -31,6 +31,12 @@ jobs:
             git curl tar xz-utils lzma make clang lld llvm \
             flex bison m4 perl python3 autoconf automake \
             build-essential libncurses-dev uuid-dev zlib1g-dev libbsd-dev
+          # Ubuntu 24.04 ships libtinfo.so.6; theos cctools ld64 links against libtinfo.so.5
+          if ! ldconfig -p | grep -q 'libtinfo\.so\.5'; then
+            sudo apt-get install -y --no-install-recommends libtinfo5 || \
+              sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
+          fi
+          sudo ldconfig
 
       - name: Cache Theos toolchain & iOS 16.5 SDK
         id: cache-theos
