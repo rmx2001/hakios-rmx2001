@@ -30,7 +30,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             git curl tar xz-utils lzma make clang lld llvm \
             flex bison m4 perl python3 autoconf automake \
-            build-essential libncurses-dev uuid-dev zlib1g-dev libbsd-dev
+            build-essential libncurses-dev uuid-dev zlib1g-dev libbsd-dev libxml2
           # Ubuntu 24.04 ships libtinfo.so.6; theos cctools ld64 links against libtinfo.so.5
           if ! ldconfig -p | grep -q 'libtinfo\.so\.5'; then
             sudo apt-get install -y --no-install-recommends libtinfo5 || \
@@ -139,6 +139,8 @@ jobs:
       - name: Build XNU kernel
         run: |
           L="${{ github.workspace }}/_ci/hakios-rmx2042/third_party/hakios-lancelot"
+          echo "Checking ld64 shared libraries:"
+          ldd "$L/xnu-deps/host/bin/ld64" || true
           bash "$L/xnu-build.sh" -j"$(nproc)"
           OUT="$L/xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
           ls -lh "$OUT"
