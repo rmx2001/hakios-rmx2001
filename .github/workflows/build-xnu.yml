@@ -12,7 +12,7 @@ on:
 jobs:
   build-xnu:
     name: Build mach.development.bcm2837
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     env:
@@ -30,7 +30,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             git curl tar xz-utils lzma make clang lld llvm \
             flex bison m4 perl python3 autoconf automake \
-            build-essential libncurses-dev uuid-dev zlib1g-dev libbsd-dev libtinfo5 libxml2
+            build-essential libncurses-dev uuid-dev zlib1g-dev libbsd-dev libxml2
+          if ! ldconfig -p | grep -q 'libtinfo\.so\.5'; then
+            sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
+          fi
+          sudo ldconfig
 
       - name: Cache Theos toolchain & iOS 16.5 SDK
         id: cache-theos
