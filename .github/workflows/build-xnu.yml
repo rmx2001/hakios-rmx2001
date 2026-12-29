@@ -137,6 +137,20 @@ jobs:
                                 "\tredwood_scp_init();\n\textern void redwood_eccci_init(void);\n\tredwood_eccci_init();\n", 1)
               print("Wired redwood_eccci_init()")
           inp_p.write_text(inp)
+
+          # Add lock-free usb_tap ring buffer in osfmk/arm64/loader_return.c for redwood_usbserial.c
+          lr_p = x / "osfmk/arm64/loader_return.c"
+          lr = lr_p.read_text()
+          if "usb_tap_buf" not in lr:
+              decl_anchor = "uint32_t loader_log_len;\n"
+              put_anchor = "\tif (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {\n"
+              assert decl_anchor in lr and put_anchor in lr, "loader_return.c anchor missing"
+              lr = lr.replace(decl_anchor,
+                              decl_anchor + "#define USB_TAP_SIZE 65536u\nchar usb_tap_buf[USB_TAP_SIZE];\nuint32_t usb_tap_head;\n", 1)
+              lr = lr.replace(put_anchor,
+                              "\t{\n\t\tuint32_t __uh = usb_tap_head;\n\t\tusb_tap_buf[__uh & (USB_TAP_SIZE - 1u)] = c;\n\t\t__atomic_store_n(&usb_tap_head, __uh + 1u, __ATOMIC_RELEASE);\n\t}\n" + put_anchor, 1)
+              lr_p.write_text(lr)
+              print("Patched loader_return.c with usb_tap_buf ring")
           PY
 
       - name: Build XNU kernel
