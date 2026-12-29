@@ -1289,6 +1289,13 @@ wf_rx_ethernet(const uint8_t *frame, uint32_t length, bool protected)
 	}
 	if (frame[0] & 1) {
 		wf_st.broadcast++;
+		static unsigned mc_said;
+		if (mc_said < 8 && (frame[0] != 0xff || frame[1] != 0xff || frame[2] != 0xff)) {
+			mc_said++;
+			printf("connsys: mcast rx %02x:%02x:%02x:%02x:%02x:%02x type %02x%02x len %u prot %d\n",
+			    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+			    frame[12], frame[13], length, protected ? 1 : 0);
+		}
 	} else {
 		wf_st.unicast++;
 	}
