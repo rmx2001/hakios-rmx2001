@@ -553,6 +553,190 @@ first_jobs(void)
 	return done;
 }
 
+extern void redwood_pwrap_lock(void);
+extern void redwood_pwrap_unlock(void);
+
+#define APMIXEDSYS_PHYS     0x1000c000
+#define MFGPLL_CON1         0x254
+#define PWRAP_PHYS          0x1000d000
+#define PWRAP_WACS2_CMD     0xc20
+#define PWRAP_WACS2_RDATA   0xc24
+#define PWRAP_WACS2_VLDCLR  0xc28
+#define PWRAP_FSM(r)        (((r) >> 16) & 7u)
+#define PMIC_VSRAM_GPU_ELR0 0x14ac  /* MT6359: 400 mV + val * 6.25 mV */
+#define PMIC_VGPU11_ELR0    0x15ac
+
+static bool
+mali_pwrap_wait(volatile uint32_t *pw, uint32_t state)
+{
+	for (unsigned i = 0; i < 10000; i++) {
+		if (PWRAP_FSM(pw[PWRAP_WACS2_RDATA / 4]) == state) {
+			return true;
+		}
+		delay(1);
+	}
+	return false;
+}
+
+static bool
+mali_pmic_read(volatile uint32_t *pw, uint16_t reg, uint16_t *value)
+{
+	bool ok = false;
+
+	redwood_pwrap_lock();
+	if (mali_pwrap_wait(pw, 0)) {
+		pw[PWRAP_WACS2_CMD / 4] = ((uint32_t)reg >> 1) << 16;
+		if (mali_pwrap_wait(pw, 6)) {
+			*value = (uint16_t)pw[PWRAP_WACS2_RDATA / 4];
+			pw[PWRAP_WACS2_VLDCLR / 4] = 1;
+			ok = true;
+		}
+	}
+	redwood_pwrap_unlock();
+	return ok;
+}
+
+static bool
+mali_pmic_write(volatile uint32_t *pw, uint16_t reg, uint16_t value)
+{
+	bool ok = false;
+
+	redwood_pwrap_lock();
+	if (mali_pwrap_wait(pw, 0)) {
+		pw[PWRAP_WACS2_CMD / 4] = (1u << 31) | (((uint32_t)reg >> 1) << 16) | value;
+		ok = mali_pwrap_wait(pw, 0);
+	}
+	redwood_pwrap_unlock();
+	return ok;
+}
+
+static void
+mali_apply_dvfs(void)
+{
+	uint32_t mode = 0;
+
+	if (!PE_parse_boot_argn("mali_dvfs", &mode, sizeof(mode)) || mode == 0) {
+		return;
+	}
+	const uint16_t want_vsram = mode >= 2 ? 0x50u : 0x48u;
+	const uint16_t want_vgpu  = mode >= 2 ? 0x40u : 0x38u;
+	const uint32_t want_con1  = mode >= 2 ? 0x8220b13bu : 0x821c44ecu;
+	const uint32_t target_mhz = mode >= 2 ? 850u : 735u;
+	volatile uint32_t *pw = (volatile uint32_t *)ml_io_map(PWRAP_PHYS, 0x1000);
+	vm_offset_t apmixed = ml_io_map(APMIXEDSYS_PHYS, 0x1000);
+	uint16_t vs_old = 0, vg_old = 0, vs_now = 0, vg_now = 0;
+	uint32_t con1_old, con1_now;
+
+	if (pw == NULL || apmixed == 0) {
+		redwood_keep("mali-dvfs: io_map failed");
+		return;
+	}
+	if (!mali_pmic_read(pw, PMIC_VSRAM_GPU_ELR0, &vs_old) ||
+	    !mali_pmic_read(pw, PMIC_VGPU11_ELR0, &vg_old)) {
+		redwood_keep("mali-dvfs: PMIC read failed");
+		return;
+	}
+	if ((vs_old & 0x7fu) < want_vsram) {
+		(void)mali_pmic_write(pw, PMIC_VSRAM_GPU_ELR0, (uint16_t)((vs_old & ~0x7fu) | want_vsram));
+		delay(500);
+	}
+	if ((vg_old & 0x7fu) < want_vgpu) {
+		(void)mali_pmic_write(pw, PMIC_VGPU11_ELR0, (uint16_t)((vg_old & ~0x7fu) | want_vgpu));
+		delay(500);
+	}
+	if (!mali_pmic_read(pw, PMIC_VSRAM_GPU_ELR0, &vs_now) ||
+	    !mali_pmic_read(pw, PMIC_VGPU11_ELR0, &vg_now) ||
+	    (vs_now & 0x7fu) < want_vsram || (vg_now & 0x7fu) < want_vgpu) {
+		redwood_keep("mali-dvfs: voltage verify failed vs=%#x vg=%#x (kept 270 MHz)", vs_now, vg_now);
+		return;
+	}
+	con1_old = rd(apmixed, MFGPLL_CON1);
+	wr(apmixed, MFGPLL_CON1, want_con1);
+	delay(200);
+	con1_now = rd(apmixed, MFGPLL_CON1);
+	redwood_keep("mali-dvfs: %u MHz (CON1 %#x -> %#x, VSRAM %#x -> %#x, VGPU %#x -> %#x)",
+	    target_mhz, con1_old, con1_now, vs_old, vs_now, vg_old, vg_now);
+}
+
+#define PMIC_VPROC1_ELR0    0x172e
+#define PMIC_VPROC2_ELR0    0x17b2
+#define ARMPLL_LL_CON1      0x204
+#define ARMPLL_L_CON1       0x214
+#define CCIPLL_CON1         0x2a4
+
+static void
+cpu_bump_pll(vm_offset_t apmixed, uint32_t off, const char *name, uint32_t want_mhz)
+{
+	uint32_t old = rd(apmixed, off);
+	uint32_t post = (old >> 24) & 7u;
+	uint32_t old_pcw = old & 0x3fffffu;
+	uint32_t old_mhz = (uint32_t)(((26ull * old_pcw) >> 14) >> post);
+	uint32_t max_vco = 3800u;
+	uint32_t cap_mhz = max_vco >> post;
+	uint32_t target = want_mhz > cap_mhz ? cap_mhz : want_mhz;
+	uint32_t pcw = (uint32_t)(((uint64_t)target << post) * 16384u / 26u);
+
+	if (old_mhz >= target || post > 2) {
+		redwood_keep("cpu-boost: %s left at %u MHz (post=%u, CON1=%#x)", name, old_mhz, post, old);
+		return;
+	}
+	wr(apmixed, off, (1u << 31) | (post << 24) | pcw);
+	delay(200);
+	uint32_t now = rd(apmixed, off);
+	uint32_t now_mhz = (uint32_t)(((26ull * (now & 0x3fffffu)) >> 14) >> ((now >> 24) & 7u));
+	redwood_keep("cpu-boost: %s %u -> %u MHz (post=%u, CON1 %#x -> %#x)", name, old_mhz, now_mhz, post, old, now);
+}
+
+static void
+cpu_apply_boost(void)
+{
+	uint32_t mode = 0;
+
+	if (!PE_parse_boot_argn("cpu_boost", &mode, sizeof(mode)) || mode == 0) {
+		return;
+	}
+	volatile uint32_t *pw = (volatile uint32_t *)ml_io_map(PWRAP_PHYS, 0x1000);
+	vm_offset_t apmixed = ml_io_map(APMIXEDSYS_PHYS, 0x1000);
+	uint16_t v1_old = 0, v2_old = 0, v1_now = 0, v2_now = 0;
+	const uint16_t want_v1 = 0x50u;
+	const uint16_t want_v2 = 0x4bu;
+
+	if (pw == NULL || apmixed == 0) {
+		redwood_keep("cpu-boost: io_map failed");
+		return;
+	}
+	if (!mali_pmic_read(pw, PMIC_VPROC1_ELR0, &v1_old) ||
+	    !mali_pmic_read(pw, PMIC_VPROC2_ELR0, &v2_old)) {
+		redwood_keep("cpu-boost: PMIC read failed");
+		return;
+	}
+	if ((v1_old & 0x7fu) < want_v1) {
+		(void)mali_pmic_write(pw, PMIC_VPROC1_ELR0, (uint16_t)((v1_old & ~0x7fu) | want_v1));
+		delay(500);
+	}
+	if ((v2_old & 0x7fu) < want_v2) {
+		(void)mali_pmic_write(pw, PMIC_VPROC2_ELR0, (uint16_t)((v2_old & ~0x7fu) | want_v2));
+		delay(500);
+	}
+	if (!mali_pmic_read(pw, PMIC_VPROC1_ELR0, &v1_now) ||
+	    !mali_pmic_read(pw, PMIC_VPROC2_ELR0, &v2_now)) {
+		redwood_keep("cpu-boost: PMIC verify read failed");
+		return;
+	}
+	redwood_keep("cpu-boost: VPROC1 %#x -> %#x, VPROC2 %#x -> %#x", v1_old, v1_now, v2_old, v2_now);
+	if ((v1_now & 0x7fu) >= want_v1) {
+		cpu_bump_pll(apmixed, ARMPLL_L_CON1, "A76", 1986u);
+	} else {
+		redwood_keep("cpu-boost: skipped A76 (VPROC1 %#x < %#x)", v1_now, want_v1);
+	}
+	if ((v2_now & 0x7fu) >= want_v2) {
+		cpu_bump_pll(apmixed, ARMPLL_LL_CON1, "A55", 1933u);
+		cpu_bump_pll(apmixed, CCIPLL_CON1, "CCI", 1050u);
+	} else {
+		redwood_keep("cpu-boost: skipped A55/CCI (VPROC2 %#x < %#x)", v2_now, want_v2);
+	}
+}
+
 static void
 mali_up(void)
 {
@@ -574,6 +758,8 @@ mali_up(void)
 	wr(topckgen, 0x54, 1u << 16);                /* parent 1: MFGPLL (safe 270MHz) */
 	wr(topckgen, 0x04, 1u << 14);                /* CLK_CFG_UPDATE */
 	printf("mali: MT6785 CLK_CFG_3=%#x SPM=%#x/%#x\n", rd(topckgen, 0x50), rd(spm, PWR_STATUS), rd(spm, PWR_STATUS_2ND));
+	mali_apply_dvfs();
+	cpu_apply_boost();
 	wr(spm, 0, 0x0b160001u);                     /* SPM power register key */
 	reached = 1;
 	for (unsigned i = 0; i < 6; i++) {
@@ -675,22 +861,24 @@ static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 static bool
 wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
-	uint64_t deadline;
+	uint64_t deadline, fast_until;
 
-	for (int i = 0; i < 20; i++) {
+	for (int i = 0; i < 40; i++) {
 		if ((rd(mali, at) & mask) == want) {
 			return true;
 		}
-		delay(10);
+		delay(5);
 	}
+	clock_interval_to_deadline(2, NSEC_PER_MSEC, &fast_until);
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	while (mach_absolute_time() < deadline) {
 		if ((rd(mali, at) & mask) == want) {
 			return true;
 		}
 		uint64_t nap;
+		uint32_t us = mach_absolute_time() < fast_until ? 50 : 200;
 
-		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
+		clock_interval_to_deadline(us, NSEC_PER_USEC, &nap);
 		lck_mtx_lock(&mali_wait_lock);
 		(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_wait_event, THREAD_UNINT, nap);
 		lck_mtx_unlock(&mali_wait_lock);
