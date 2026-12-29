@@ -384,6 +384,7 @@ public:
 	void present(const uint8_t * swap);
 	void shot(MiniIOSurface * s);
 	bool grab(uint8_t * out, uint32_t max, uint32_t * width, uint32_t * height, uint32_t * stride);
+	bool grab565(uint16_t * out, uint32_t out_w, uint32_t out_h);
 	uint32_t        fShotStats;
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void presenter(void);
@@ -485,8 +486,8 @@ IOMobileFramebuffer::publishModes(void)
  * mtkloader/mtkdbg.h): the second one is drawn while the first is shown, and then OVL0 is pointed at
  * it. Only when OVL0 reads where the console's framebuffer is and the second picture fits.
  */
-#define FLIP_OVL0               0x1400b000ULL           /* mtkloader/mtkdbg.h: OVL0_BASE */
-#define FLIP_OVL_L0_ADDR        0xf40
+#define FLIP_OVL0               0x14008000ULL           /* RMX2001 MT6785 mtkloader/mtkdbg.h: OVL0_BASE */
+#define FLIP_OVL_L0_ADDR        0xf60
 #define FLIP_LK_FB_BASE         0x787b0000ULL
 #define FLIP_LK_FB_SIZE         0x1050000ULL
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -526,6 +527,223 @@ cleanCache(uint8_t * at, size_t bytes)
 	}
 	__asm__ volatile ("dsb sy");
 }
+
+
+/* ---- RMX2001 MT6785 DSI0 (0x14014000) backlight (DCS 0x51 11-bit) + true 90Hz VFP switch ---- */
+#define DSI0_PHYS            0x14014000ULL
+#define DSI_START            0x000
+#define DSI_INTSTA           0x00c
+#define DSI_MODE_CTRL        0x014
+#define DSI_VSA_NL           0x020
+#define DSI_VBP_NL           0x024
+#define DSI_VFP_NL           0x028
+#define DSI_VACT_NL          0x02c
+#define DSI_VM_CMD_CON       0x130
+#define DSI_VM_CMD_DATA0     0x134
+#define DSI_SHADOW_DEBUG     0x190
+#define DSI_SHADOW_STA       0x194
+
+#define DSI_START_VM_CMD     (1u << 16)
+#define DSI_INT_VM_CMD_DONE  (1u << 5)
+#define DSI_VM_CMD_EN        (1u << 0)
+#define DSI_VM_LONG_PKT      (1u << 1)
+#define DSI_VM_TS_VFP_EN     (1u << 5)
+#define DSI_DCS_SHORT_1      0x15u
+#define DSI_DCS_LONG         0x39u
+
+#define NT36672C_VFP_60HZ    1291u
+#define NT36672C_VFP_90HZ    54u
+
+extern "C" {
+#include <sys/sysctl.h>
+}
+
+static volatile uint32_t * gDSIRegs;
+static IOLock * gDSILock;
+static uint32_t gBLLevel = 500;     /* 0..1000 */
+static bool     gBLPowered = true;
+static uint32_t gBLLogCount;
+static uint32_t gDSIFps = 60;
+static bool     gDSIReady;
+
+static bool
+dsiSendVMCmd(uint32_t con, uint32_t data0, bool hasData0)
+{
+	if (gDSIRegs == NULL || !gDSIReady) {
+		return false;
+	}
+	/* Clear pending VM_CMD_DONE */
+	gDSIRegs[DSI_INTSTA / 4] &= ~DSI_INT_VM_CMD_DONE;
+	if (hasData0) {
+		gDSIRegs[DSI_VM_CMD_DATA0 / 4] = data0;
+	}
+	gDSIRegs[DSI_VM_CMD_CON / 4] = con;
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	uint32_t st = gDSIRegs[DSI_START / 4] & ~DSI_START_VM_CMD;
+	gDSIRegs[DSI_START / 4] = st;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	gDSIRegs[DSI_START / 4] = st | DSI_START_VM_CMD;
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	bool done = false;
+	for (int i = 0; i < 300; i++) {
+		if (gDSIRegs[DSI_INTSTA / 4] & DSI_INT_VM_CMD_DONE) {
+			gDSIRegs[DSI_INTSTA / 4] &= ~DSI_INT_VM_CMD_DONE;
+			done = true;
+			break;
+		}
+		IODelay(100);
+	}
+	return done;
+}
+
+static void
+dsiSendBacklight11(uint32_t bl11)
+{
+	if (bl11 > 2047u) {
+		bl11 = 2047u;
+	}
+	if (gDSILock != NULL) {
+		IOLockLock(gDSILock);
+	}
+	bool ok1 = true;
+	if (bl11 == 0) {
+		/* nt36672c_tianma: {0x53, 1, {0x24}} then {0x51, 3, {0x00, 0x00, 0x00}} */
+		uint32_t con53 = DSI_VM_CMD_EN | DSI_VM_TS_VFP_EN |
+		    (DSI_DCS_SHORT_1 << 8) | (0x53u << 16) | (0x24u << 24);
+		ok1 = dsiSendVMCmd(con53, 0, false);
+	} else if (bl11 < 10u) {
+		bl11 = 10u;
+	}
+	uint32_t msb = (bl11 >> 8) & 0x07u;
+	uint32_t lsb = bl11 & 0xffu;
+	uint32_t con51 = DSI_VM_CMD_EN | DSI_VM_LONG_PKT | DSI_VM_TS_VFP_EN |
+	    (DSI_DCS_LONG << 8) | (4u << 16);
+	uint32_t data0 = 0x51u | (msb << 8) | (lsb << 16);
+	bool ok2 = dsiSendVMCmd(con51, data0, true);
+	if (gDSILock != NULL) {
+		IOLockUnlock(gDSILock);
+	}
+	if (gBLLogCount++ < 32) {
+		redwood_keep("MiniIOMobileFramebuffer: dsi-bl level=%u powered=%d bl11=%u ok=%d/%d",
+		    gBLLevel, gBLPowered ? 1 : 0, bl11, ok1 ? 1 : 0, ok2 ? 1 : 0);
+	}
+}
+
+static void
+backlightApply(void)
+{
+	if (gDSIRegs == NULL || !gDSIReady) {
+		return;
+	}
+	uint32_t eff = gBLPowered ? gBLLevel : 0;
+	uint32_t bl11 = (eff * 2047u) / 1000u;
+	dsiSendBacklight11(bl11);
+}
+
+static void
+dsiSetFps(uint32_t fps)
+{
+	if (gDSIRegs == NULL || !gDSIReady) {
+		return;
+	}
+	uint32_t vact = gDSIRegs[DSI_VACT_NL / 4];
+	if (vact != 2400u) {
+		redwood_keep("MiniIOMobileFramebuffer: dsi-fps skip (unexpected vact=%u)", vact);
+		return;
+	}
+	uint32_t old_vfp = gDSIRegs[DSI_VFP_NL / 4];
+	uint32_t new_vfp = (fps >= 90u) ? NT36672C_VFP_90HZ : NT36672C_VFP_60HZ;
+	gDSIRegs[DSI_VFP_NL / 4] = new_vfp;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint32_t readback = gDSIRegs[DSI_VFP_NL / 4];
+	uint32_t shsta = gDSIRegs[DSI_SHADOW_STA / 4];
+	gDSIFps = (readback == NT36672C_VFP_90HZ) ? 90u : 60u;
+	redwood_keep("MiniIOMobileFramebuffer: dsi-fps %u Hz (vfp %u -> %u, rb=%u, shadow_sta=%#x)",
+	    gDSIFps, old_vfp, new_vfp, readback, shsta);
+}
+
+static void
+dsiInit(void)
+{
+	if (gDSIRegs != NULL) {
+		return;
+	}
+	gDSILock = IOLockAlloc();
+	gDSIRegs = (volatile uint32_t *) ml_io_map(DSI0_PHYS, 0x1000);
+	if (gDSIRegs == NULL) {
+		redwood_keep("MiniIOMobileFramebuffer: DSI0 map failed");
+		return;
+	}
+	uint32_t start = gDSIRegs[DSI_START / 4];
+	uint32_t intsta = gDSIRegs[DSI_INTSTA / 4];
+	uint32_t mode = gDSIRegs[DSI_MODE_CTRL / 4];
+	uint32_t vsa = gDSIRegs[DSI_VSA_NL / 4];
+	uint32_t vbp = gDSIRegs[DSI_VBP_NL / 4];
+	uint32_t vfp = gDSIRegs[DSI_VFP_NL / 4];
+	uint32_t vact = gDSIRegs[DSI_VACT_NL / 4];
+	uint32_t vmcon = gDSIRegs[DSI_VM_CMD_CON / 4];
+	uint32_t shdbg = gDSIRegs[DSI_SHADOW_DEBUG / 4];
+	uint32_t shsta = gDSIRegs[DSI_SHADOW_STA / 4];
+	redwood_keep("MiniIOMobileFramebuffer: DSI0 start=%#x int=%#x mode=%#x vsa=%u vbp=%u vfp=%u vact=%u vm=%#x sh=%#x/%#x",
+	    start, intsta, mode, vsa, vbp, vfp, vact, vmcon, shdbg, shsta);
+	if (vact == 2400u && (mode & 3u) != 0) {
+		gDSIReady = true;
+		/* Stay at native 60 Hz (vfp=1291) for locked frame pacing; kern.redwood.dsi_fps can still switch to 90 */
+		gDSIFps = (vfp == NT36672C_VFP_90HZ) ? 90u : 60u;
+		redwood_keep("MiniIOMobileFramebuffer: dsi-fps locked %u Hz (vfp=%u)", gDSIFps, vfp);
+	} else {
+		redwood_keep("MiniIOMobileFramebuffer: DSI0 not in expected 2400p video mode, skipping writes");
+	}
+}
+
+static int
+redwood_backlight_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = gBLLevel;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > 1000u) {
+			val = 1000u;
+		}
+		gBLLevel = val;
+		backlightApply();
+	}
+	return err;
+}
+
+static int
+redwood_dsifps_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = gDSIFps;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		dsiSetFps(val);
+	}
+	return err;
+}
+
+SYSCTL_DECL(_kern_redwood);
+SYSCTL_PROC(_kern_redwood, OID_AUTO, backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, redwood_backlight_sysctl, "I", "RMX2001 DSI0 0x51 backlight level 0..1000");
+extern "C" void redwood_usbserial_snap_request(void);
+
+static int
+redwood_snap_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL && val != 0) {
+		redwood_usbserial_snap_request();
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, dsi_fps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, redwood_dsifps_sysctl, "I", "RMX2001 nt36672c_tianma physical DSI fps 60 or 90");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, snap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, redwood_snap_sysctl, "I", "Trigger live COM12 RGB565 screenshot");
 
 void
 IOMobileFramebuffer::flipStart(void)
@@ -706,6 +924,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		    fWidth - 2 * fCropX, fWidth, fHeight - 2 * fCropY, fHeight);
 	}
 	flipStart();
+	dsiInit();
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
@@ -1011,6 +1230,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		y1 = job->py0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 		blend = fb->fHelperBlend[index];
 		fb->drawRows(job, y0, y1, blend);
+		fb->cleanRows(y0, y1);
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
 		if (fb->fHelpersBusy == 0) {
@@ -1118,13 +1338,16 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fHelperGeneration++;
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
-	drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow);
+	{
+		int32_t pyMid = py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads);
+		drawRows(&job, py0, pyMid, fBlendRow);
+		cleanRows(py0, pyMid);
+	}
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
-	cleanRows(py0, py1);
 }
 
 /*
@@ -1353,10 +1576,51 @@ IOMobileFramebuffer::grab(uint8_t * out, uint32_t max, uint32_t * width, uint32_
 	return true;
 }
 
+bool
+IOMobileFramebuffer::grab565(uint16_t * out, uint32_t out_w, uint32_t out_h)
+{
+	const uint8_t * from = fFlip ? fFlipVA[fFront] : fBase;
+	uint32_t sw = fPanelWidth, sh = fPanelHeight, rb = fRowBytes;
+
+	if (from == NULL || sw == 0 || sh == 0 || out == NULL || out_w == 0 || out_h == 0) {
+		return false;
+	}
+	IOLockLock(fLock);
+	from = fFlip ? fFlipVA[fFront] : fBase;
+	for (uint32_t y = 0; y < out_h; y++) {
+		uint32_t sy = (uint32_t)(((uint64_t)y * sh) / out_h);
+		if (sy >= sh) sy = sh - 1;
+		const uint8_t * row = from + (size_t)sy * rb;
+		uint16_t * dst = out + (size_t)y * out_w;
+		for (uint32_t x = 0; x < out_w; x++) {
+			uint32_t sx = (uint32_t)(((uint64_t)x * sw) / out_w);
+			if (sx >= sw) sx = sw - 1;
+			const uint8_t * px = row + (size_t)sx * 4;
+			uint16_t r = (uint16_t)(px[2] >> 3);
+			uint16_t g = (uint16_t)(px[1] >> 2);
+			uint16_t b = (uint16_t)(px[0] >> 3);
+			dst[x] = (uint16_t)((r << 11) | (g << 5) | b);
+		}
+	}
+	IOLockUnlock(fLock);
+	return true;
+}
+
 extern "C" bool
 RedwoodFramebufferGrab(uint8_t * out, uint32_t max, uint32_t * width, uint32_t * height, uint32_t * stride)
 {
 	return gLiveFB != NULL && gLiveFB->grab(out, max, width, height, stride);
+}
+
+extern "C" void redwood_usbserial_snap_request(void);
+
+extern "C" bool
+RedwoodFramebufferGrab565(uint16_t * out, uint32_t out_w, uint32_t out_h)
+{
+	if (gLiveFB == NULL || out == NULL || out_w == 0 || out_h == 0) {
+		return false;
+	}
+	return gLiveFB->grab565(out, out_w, out_h);
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
@@ -1943,6 +2207,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
+		gBLPowered = (args->scalarInputCount == 0 || in[0] != 0);
+		backlightApply();
+		return kIOReturnSuccess;
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
 
