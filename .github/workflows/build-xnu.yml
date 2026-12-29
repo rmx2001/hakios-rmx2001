@@ -31,8 +31,12 @@ jobs:
             git curl tar xz-utils lzma make clang lld llvm \
             flex bison m4 perl python3 autoconf automake \
             build-essential libncurses-dev uuid-dev zlib1g-dev libbsd-dev libxml2
+          # Real libtinfo5 (provides NCURSES_TINFO_5.0.19991023 symbol required by sbingner libLLVM-10.so)
           if ! ldconfig -p | grep -q 'libtinfo\.so\.5'; then
-            sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
+            curl -fL --retry 3 -sS -o /tmp/libtinfo5.deb \
+              "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb"
+            sudo dpkg -i /tmp/libtinfo5.deb
+            rm -f /tmp/libtinfo5.deb
           fi
           sudo ldconfig
 
@@ -66,6 +70,7 @@ jobs:
           mv "$TC_DIR" "$THEOS/toolchain/linux/iphone"
           rm -rf "$RUNNER_TEMP/tc"
           ls -la "$THEOS/toolchain/linux/iphone/bin/ld" "$THEOS/sdks/iPhoneOS16.5.sdk/usr/include"
+          "$THEOS/toolchain/linux/iphone/bin/ld" -v
 
       - name: Cache upstream hakios-lancelot + xnu-deps + xnu-src
         id: cache-xnu
