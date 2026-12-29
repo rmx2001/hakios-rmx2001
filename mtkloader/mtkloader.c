@@ -3605,6 +3605,53 @@ void mtkloader_main(uint64_t dtb)
 		int dc_choice = dualcore_menu();
 		if (dc_choice == DC_BOOT_ANDROID) {
 			chain_android();
+		} else if (dc_choice == DC_BOOT_UEFI) {
+			const struct payload_header *ph = payload_find();
+			const uint8_t *uefi_src = NULL;
+			uint32_t uefi_sz = 0;
+			if (ph) {
+				const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
+				while (p + sizeof(struct payload_entry) <= pend) {
+					const struct payload_entry *e = (const struct payload_entry *)p;
+					if (e->name[0] == 0) {
+						break;
+					}
+					if (strcmp(e->name, "uefi") == 0) {
+						uefi_src = p + sizeof(*e);
+						uefi_sz = e->size;
+						break;
+					}
+					p += sizeof(*e) + ((e->size + 15) & ~15u);
+				}
+			}
+			if (uefi_src != NULL && uefi_sz > 0u && uefi_sz <= 0x00200000u) {
+				uint8_t *dst = (uint8_t *)0x40080000ULL;
+				for (uint32_t i = 0; i < uefi_sz; i++) {
+					dst[i] = uefi_src[i];
+				}
+				wdt_disable();
+				__asm__ volatile(
+					"dsb sy\n"
+					"ic iallu\n"
+					"dsb sy\n"
+					"isb\n"
+					"mov x0, %0\n"
+					"mov x1, xzr\n"
+					"mov x2, xzr\n"
+					"mov x3, xzr\n"
+					"br %1\n"
+					:
+					: "r"(dtb), "r"(0x40080000ULL)
+					: "x0", "x1", "x2", "x3", "memory");
+				for (;;) { }
+			}
+			fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
+			fbc.x = 0;
+			fbc.y = fbc.top = 0;
+			fbc.fg = 0xffff6060u;
+			out("ERROR: no valid 'uefi' payload entry (max 2 MiB)\n");
+			dbg_delay_ms(3000);
+			chain_android();
 		} else if (dc_choice == DC_BOOT_RECOVERY || dc_choice == DC_BOOT_FASTBOOT) {
 			dc_reboot_to_mode(dc_choice);
 		}

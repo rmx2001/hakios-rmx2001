@@ -31,9 +31,10 @@
 
 #define DC_BOOT_ANDROID   0
 #define DC_BOOT_IOS       1
-#define DC_BOOT_RECOVERY  2
-#define DC_BOOT_FASTBOOT  3
-#define DC_NUM_ITEMS      4
+#define DC_BOOT_UEFI      2
+#define DC_BOOT_RECOVERY  3
+#define DC_BOOT_FASTBOOT  4
+#define DC_NUM_ITEMS      5
 
 #ifndef DC_DEFAULT_ITEM
 #define DC_DEFAULT_ITEM   DC_BOOT_ANDROID
@@ -234,12 +235,13 @@ static inline void dc_draw_card(int idx, int selected)
 	static const struct dc_item items[DC_NUM_ITEMS] = {
 		{ "Android",  "Default ROM - Direct boot",    "Booting Android...",       icon_android_rle,  ICON_ANDROID_PAIRS,  0xff3ddc84u, 0xff0c1f16u },
 		{ "iOS 16.5", "XNU / Darwin - Dual-boot",     "Booting iOS 16.5...",      icon_ios_rle,      ICON_IOS_PAIRS,      0xffe8f1ffu, 0xff0f1218u },
+		{ "UEFI",     "EDK2 ARM64 Shell & Boot",      "Booting UEFI...",          icon_fastboot_rle, ICON_FASTBOOT_PAIRS, 0xffa78bfau, 0xff161124u },
 		{ "Recovery", "TWRP Recovery - Warm reboot",  "Rebooting to Recovery...", icon_recovery_rle, ICON_RECOVERY_PAIRS, 0xffffb020u, 0xff16120au },
 		{ "Fastboot", "Bootloader Mode - USB flash",  "Rebooting to Fastboot...", icon_fastboot_rle, ICON_FASTBOOT_PAIRS, 0xff38bdf8u, 0xff0b151eu },
 	};
 	const struct dc_item *it = &items[idx];
-	uint32_t cx = 84u, cw = PANEL_W - 168u, ch = 166u;
-	uint32_t cy = 720u + (uint32_t)idx * (ch + 28u);
+	uint32_t cx = 84u, cw = PANEL_W - 168u, ch = 138u;
+	uint32_t cy = 716u + (uint32_t)idx * (ch + 20u);
 	uint32_t bg = selected ? it->sel_bg : 0xff0a0d12u;
 
 	fb_rect(cx, cy, cw, ch, bg);
@@ -248,17 +250,17 @@ static inline void dc_draw_card(int idx, int selected)
 		fb_rect(cx, cy, 12u, ch, it->accent);
 	}
 	dc_draw_rle(cx + 42u, cy + (ch - DC_ICON_H) / 2u, DC_ICON_W, DC_ICON_H, it->icon, it->icon_pairs, 1);
-	dc_str(cx + 150u, cy + 40u, it->title, 4u, selected ? 0xffffffffu : 0xffcbd5e1u, bg);
-	dc_str(cx + 150u, cy + 114u, it->desc, 2u, selected ? it->accent : 0xff64748bu, bg);
+	dc_str(cx + 150u, cy + 28u, it->title, 4u, selected ? 0xffffffffu : 0xffcbd5e1u, bg);
+	dc_str(cx + 150u, cy + 94u, it->desc, 2u, selected ? it->accent : 0xff64748bu, bg);
 	if (selected) {
-		dc_str(cx + cw - 52u, cy + 62u, "<", 3u, it->accent, bg);
+		dc_str(cx + cw - 52u, cy + 48u, "<", 3u, it->accent, bg);
 	}
 }
 
 static inline void dc_draw_footer(uint32_t remain_ms, uint32_t total_ms, int paused, int sel)
 {
-	static const char *const names[DC_NUM_ITEMS] = { "Android", "iOS 16.5", "Recovery", "Fastboot" };
-	static const uint32_t accents[DC_NUM_ITEMS] = { 0xff3ddc84u, 0xffe8f1ffu, 0xffffb020u, 0xff38bdf8u };
+	static const char *const names[DC_NUM_ITEMS] = { "Android", "iOS 16.5", "UEFI", "Recovery", "Fastboot" };
+	static const uint32_t accents[DC_NUM_ITEMS] = { 0xff3ddc84u, 0xffe8f1ffu, 0xffa78bfau, 0xffffb020u, 0xff38bdf8u };
 	uint32_t fy = 1610u;
 
 	fb_rect(80u, fy + 56u, PANEL_W - 160u, 80u, 0xff000000u);
@@ -298,10 +300,11 @@ static inline void dc_show_status(int sel)
 	static const char *const msgs[DC_NUM_ITEMS] = {
 		"Booting Android...",
 		"Booting iOS 16.5...",
+		"Booting UEFI...",
 		"Rebooting to Recovery...",
 		"Rebooting to Fastboot...",
 	};
-	static const uint32_t accents[DC_NUM_ITEMS] = { 0xff3ddc84u, 0xffe8f1ffu, 0xffffb020u, 0xff38bdf8u };
+	static const uint32_t accents[DC_NUM_ITEMS] = { 0xff3ddc84u, 0xffe8f1ffu, 0xffa78bfau, 0xffffb020u, 0xff38bdf8u };
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	dc_draw_rle((PANEL_W - DC_LOGO_W) / 2u, 900u, DC_LOGO_W, DC_LOGO_H, dc_logo_rle, DC_LOGO_PAIRS, 1);
 	dc_str_center(1160u, msgs[sel], 3u, accents[sel], 0xff000000u);
@@ -388,7 +391,7 @@ static inline int dualcore_menu(void)
 	int last_dtr = 0;
 	usb_cdc_init();
 	usb_cdc_puts("\n=== DualCore Boot Manager (RMX2001 / MT6785T) ===\n");
-	usb_cdc_puts("Options: [0] Android  [1] iOS 16.5  [2] Recovery  [3] Fastboot\n");
+	usb_cdc_puts("Options: [0] Android  [1] iOS 16.5  [2] UEFI  [3] Recovery  [4] Fastboot\n");
 #endif
 
 	if (!fbc.base) {
