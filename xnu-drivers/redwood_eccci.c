@@ -4,14 +4,23 @@
  * Step 1 (read-only): checks SPM power domain status, bus-protect flags,
  * infrastructure reset/clock state, and — only if MD1 is already powered and
  * unprotected — reads AP_CCIF0 handshake registers and MD1 boot stats.
- * Never writes any register in step 1, so it cannot hang or abort the bus.
+ *
+ * Step 2 (read-only): parses LK's mblock-17-ccci_tag_mem (0xBFFEF000, 64 KiB)
+ * tag table and peeks the first 16 words of mblock-20-ccci (0x8C000000) to
+ * discover exact MD1 image layout, SMEM offsets, and whether MD1 is running.
+ * Never writes any register in step 1 or step 2.
  *
  * Register map verified against RMX2001 kernel sources:
  *   drivers/clk/mediatek/clk-mt6785-pg.c
  *   drivers/misc/mediatek/eccci/mt6785/{modem_reg_base.h,md_sys1_platform.c}
  *   arch/arm64/boot/dts/mediatek/mt6785.dts
+ * Live DT mblock reservations (RMX2001 Android):
+ *   mblock-17-ccci_tag_mem: 0xBFFEF000 (0x00010000)
+ *   mblock-18-ccci:         0xAC000000 (0x10000000)
+ *   mblock-19-md_smem_nc:   0x8E000000 (0x00170000)
+ *   mblock-20-ccci:         0x8C000000 (0x00D00000, no-map)
  *
- * Boot-arg: ccci_step=0 disables, ccci_step=1 runs read-only probe (default 1).
+ * Boot-arg: ccci_step=0 disables, 1=step1, 2=step1+step2 read-only (default 2).
  */
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -47,10 +56,24 @@ extern void redwood_keep(const char *format, ...) __printflike(1, 2);
 #define APCCIF_TCHNUM                   0x0Cu
 #define APCCIF_RCHNUM                   0x10u
 #define APCCIF_ACK                      0x14u
+#define APCCIF_CHDATA                   0x100u
 
 #define MD1_CFG_PAGE_PHYS               0x1020E000u
 #define MD1_CFG_BOOT_STATS_OFF          0x0300u
 #define MD1_BOOT_STATS_SELECT_OFF       0x0700u
+
+/* LK reserved-memory regions from RMX2001 live DT */
+#define CCCI_TAG_MEM_PHYS               0xBFFEF000u
+#define CCCI_TAG_MEM_SIZE               0x00010000u
+#define CCCI_MD1_RSV_PHYS               0x8C000000u
+#define CCCI_MD1_SMEM_NC_PHYS           0x8E000000u
+
+/* MediaTek LK ccci tag header: char name[16]; uint32_t size; uint32_t pad; */
+struct ccci_lk_tag_hdr {
+	char name[16];
+	uint32_t size;
+	uint32_t reserved;
+};
 
 static inline uint32_t
 ccci_rd(vm_offset_t base, uint32_t off)
@@ -58,12 +81,81 @@ ccci_rd(vm_offset_t base, uint32_t off)
 	return *(volatile uint32_t *)(base + off);
 }
 
+static void
+ccci_dump_tags(void)
+{
+	vm_offset_t tag_va = ml_io_map(CCCI_TAG_MEM_PHYS, 0x2000u);
+	if (tag_va == 0) {
+		redwood_keep("eccci: step2 tag_mem io_map failed");
+		return;
+	}
+
+	const uint8_t *p = (const uint8_t *)tag_va;
+	const uint32_t *w = (const uint32_t *)tag_va;
+	redwood_keep("eccci: tag0 @%#x: %08x %08x %08x %08x %08x %08x",
+	    CCCI_TAG_MEM_PHYS, w[0], w[1], w[2], w[3], w[4], w[5]);
+
+	/* Walk up to 24 LK tags (stop on empty/invalid entry) */
+	uint32_t off = 0;
+	unsigned found = 0;
+	while (off + sizeof(struct ccci_lk_tag_hdr) <= 0x2000u && found < 24) {
+		char nm[17];
+		uint32_t sz, rsv;
+		bool printable = true;
+
+		memcpy(nm, p + off, 16);
+		nm[16] = '\0';
+		if (nm[0] == '\0' || (uint8_t)nm[0] < 0x20 || (uint8_t)nm[0] > 0x7e) {
+			break;
+		}
+		for (int i = 0; i < 16 && nm[i] != '\0'; i++) {
+			if ((uint8_t)nm[i] < 0x20 || (uint8_t)nm[i] > 0x7e) {
+				printable = false;
+				break;
+			}
+		}
+		if (!printable) {
+			break;
+		}
+		sz = *(const uint32_t *)(p + off + 16);
+		rsv = *(const uint32_t *)(p + off + 20);
+		if (sz > 0x1000u || off + sizeof(struct ccci_lk_tag_hdr) + sz > 0x2000u) {
+			redwood_keep("eccci: tag '%s' bad sz=%#x rsv=%#x", nm, sz, rsv);
+			break;
+		}
+		const uint32_t *val = (const uint32_t *)(p + off + sizeof(struct ccci_lk_tag_hdr));
+		uint32_t v0 = sz >= 4 ? val[0] : 0;
+		uint32_t v1 = sz >= 8 ? val[1] : 0;
+		uint32_t v2 = sz >= 12 ? val[2] : 0;
+		uint32_t v3 = sz >= 16 ? val[3] : 0;
+		redwood_keep("eccci: tag[%u] '%s' sz=%u: %08x %08x %08x %08x",
+		    found, nm, sz, v0, v1, v2, v3);
+		off += (uint32_t)sizeof(struct ccci_lk_tag_hdr) + ((sz + 3u) & ~3u);
+		found++;
+	}
+	redwood_keep("eccci: step2 parsed %u tags (next off=%#x)", found, off);
+
+	/* Peek first words of mblock-20 (MD1 img/reserved) & mblock-19 (SMEM non-cache) */
+	vm_offset_t md_va = ml_io_map(CCCI_MD1_RSV_PHYS, 0x1000u);
+	if (md_va != 0) {
+		const uint32_t *mw = (const uint32_t *)md_va;
+		redwood_keep("eccci: md1_rsv @%#x: %08x %08x %08x %08x",
+		    CCCI_MD1_RSV_PHYS, mw[0], mw[1], mw[2], mw[3]);
+	}
+	vm_offset_t sm_va = ml_io_map(CCCI_MD1_SMEM_NC_PHYS, 0x1000u);
+	if (sm_va != 0) {
+		const uint32_t *sw = (const uint32_t *)sm_va;
+		redwood_keep("eccci: smem_nc @%#x: %08x %08x %08x %08x",
+		    CCCI_MD1_SMEM_NC_PHYS, sw[0], sw[1], sw[2], sw[3]);
+	}
+}
+
 void redwood_eccci_init(void);
 
 void
 redwood_eccci_init(void)
 {
-	uint32_t step = 1;
+	uint32_t step = 2;
 	vm_offset_t spm, infra;
 	uint32_t pwr1, pwr2, md1_con, buck_iso;
 	uint32_t rst_sta, prot0, prot0_sta, prot1, prot1_sta, srcck;
@@ -103,24 +195,28 @@ redwood_eccci_init(void)
 	redwood_keep("eccci: prot0=%#x(sta=%#x) prot1=%#x(sta=%#x) on=%d unprot=%d",
 	    prot0, prot0_sta, prot1, prot1_sta, powered ? 1 : 0, unprotected ? 1 : 0);
 
-	if (!powered || !unprotected) {
+	if (powered && unprotected) {
+		vm_offset_t ccif0 = ml_io_map(AP_CCIF0_PHYS, 0x1000u);
+		vm_offset_t md1_cfg = ml_io_map(MD1_CFG_PAGE_PHYS, 0x1000u);
+		if (ccif0 != 0 && md1_cfg != 0) {
+			redwood_keep("eccci: CCIF0 con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x",
+			    ccci_rd(ccif0, APCCIF_CON), ccci_rd(ccif0, APCCIF_BUSY),
+			    ccci_rd(ccif0, APCCIF_START), ccci_rd(ccif0, APCCIF_TCHNUM),
+			    ccci_rd(ccif0, APCCIF_RCHNUM), ccci_rd(ccif0, APCCIF_ACK));
+			redwood_keep("eccci: MD1 boot_stats=%#x sel=%#x ch0=%#x %#x %#x %#x",
+			    ccci_rd(md1_cfg, MD1_CFG_BOOT_STATS_OFF),
+			    ccci_rd(md1_cfg, MD1_BOOT_STATS_SELECT_OFF),
+			    ccci_rd(ccif0, APCCIF_CHDATA + 0),
+			    ccci_rd(ccif0, APCCIF_CHDATA + 4),
+			    ccci_rd(ccif0, APCCIF_CHDATA + 8),
+			    ccci_rd(ccif0, APCCIF_CHDATA + 12));
+		}
+	} else {
 		redwood_keep("eccci: MD1 is %s; skipping CCIF0/boot_stats reads safely",
 		    !powered ? "powered OFF" : "bus-protected");
-		return;
 	}
 
-	vm_offset_t ccif0 = ml_io_map(AP_CCIF0_PHYS, 0x1000u);
-	vm_offset_t md1_cfg = ml_io_map(MD1_CFG_PAGE_PHYS, 0x1000u);
-	if (ccif0 == 0 || md1_cfg == 0) {
-		redwood_keep("eccci: ccif0/md1_cfg io_map failed");
-		return;
+	if (step >= 2) {
+		ccci_dump_tags();
 	}
-
-	redwood_keep("eccci: CCIF0 con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x",
-	    ccci_rd(ccif0, APCCIF_CON), ccci_rd(ccif0, APCCIF_BUSY),
-	    ccci_rd(ccif0, APCCIF_START), ccci_rd(ccif0, APCCIF_TCHNUM),
-	    ccci_rd(ccif0, APCCIF_RCHNUM), ccci_rd(ccif0, APCCIF_ACK));
-	redwood_keep("eccci: MD1 boot_stats=%#x sel=%#x",
-	    ccci_rd(md1_cfg, MD1_CFG_BOOT_STATS_OFF),
-	    ccci_rd(md1_cfg, MD1_BOOT_STATS_SELECT_OFF));
 }
