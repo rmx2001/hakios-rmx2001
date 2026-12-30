@@ -76,3 +76,36 @@ Every address and pin below was verified on a real **Realme 6 (`RMX2001`, RUI 1.
 - `SSUSB IPPC`: `0x11203e00`
 - `U2PHY` (`usbphy0 @ 0x11e40000`, `COM_BASE = +0x300`): `0x11e40300` (`ACR6 +0x18`, `ACR4 +0x20`, `DTM0 +0x68`, `DTM1 +0x6c`)
 - Clock gate: `INFRACFG_AO_USB_CG` = `0x100010a8` (`MODULE_SW_CG_2_CLR`) bit `1`
+
+## Vibrator / Haptics (`MT6359`)
+- `LDO_VIBR_CON0 = 0x1d4a` (bit `0`: `RG_LDO_VIBR_EN`)
+- `VIBR_ANA_CON0 = 0x1fb0` (bits `[11:8]`: `RG_VIBR_VOSEL`; DT default `0x0b` = `3.0 V`, `vib_timer = 30 ms`)
+
+## Rear LED Torch / Charger PMU (`MT6360`, `I2C5`)
+- Bus: `i2c5@11016000` (`SCL = GPIO 28`, `SDA = GPIO 29`, `MODE 1` pull-up)
+- Live devices: `5-0034` (`subpmic` / charger / FLED), `5-001a` (`subpmic_pmic`), `5-004e` (`usb_type_c`), `5-0064` (`subpmic_ldo`)
+- Torch registers (`0x34`): `DEV_INFO = 0x00` (`(v & 0xf0) == 0x50`), `FLED1_TOR_CTRL = 0x75`, `FLED2_TOR_CTRL = 0x79`, `FLED_EN = 0x7E` (`TORCH = BIT(3)`, `STROBE = BIT(2)`, `CS1 = BIT(1)`, `CS2 = BIT(0)`)
+
+## Backlight / Headset / Thermal
+- **LCD Backlight**: `disp_pwm0@1100e000` (`led_mode = 4`, Android `max_brightness = 2047` / 11-bit)
+- **3.5 mm Jack (`ACCDET`)**: `MT6359_ACCDET_CON26 = 0x26bc` (`EINT0_MEM_IN = [7:6]`)
+- **Thermal**: `therm_ctrl@1100b000`; live zones: `mtktscpu`, `mtktspmic`, `mtktsAP`, `mtktsbtsmdpa`, `mtktswmt`, `mtktspa`, `battery`
+
+## Cameras (Live Verified)
+- **External Camera LDO (`WL2864C`)**: `I2C6` (`SCL = GPIO 45`, `SDA = GPIO 46`), slave `0x29`
+  - `0x00`: `CHIP_REV`, `0x03..0x09`: `LDO1..7_OUT`, `0x0E`: `LDO_EN`
+  - Captured live `s5kgw1` power-on sequence: `0x06 = 0x80` (`LDO4` `AVDD2` `2.8 V`), `0x07 = 0x80` (`LDO5` `VDDAF` `2.8 V`), `0x0E |= 0x18` (bits 3 & 4)
+- **Main (`CAM[0]`, `I2C2`, `GPIO 112/113`)**: `s5kgw1_mipi_raw`, ID **`0x0971`**, slave `0x1A` (`AF 0x0C`, `EEPROM 0x50`, `4640×3472`, `24 MHz` MCLK, `cam0_rst = GPIO 119`, `cam0_vcamd = GPIO 123`)
+- **Front (`CAM[1]`, `I2C4`, `GPIO 110/111`)**: `s5k3p9sp_mipi_raw`, ID **`0x3109`**, slave `0x2D` (`EEPROM 0x52`, `2320×1744`, `24 MHz` MCLK, 4 MIPI lanes, `cam1_rst = GPIO 124`)
+- **Wide (`CAM[2]`, `I2C4`, `GPIO 110/111`)**: slave `0x10` (`AF 0x0C`, `EEPROM 0x50`, `cam2_rst = GPIO 197`)
+- **Macro/Depth (`CAM[3/4]`)**: `cam3_pnd = GPIO 125`, `cam4_pnd = GPIO 118`; `VCAMIO` = `MT6359 0x1cb0`
+
+## Cellular Modem (`MD1` / `ECCCI`)
+- Firmware: `MOLY.LR13.R1.TC16.Q.G90T.PR1.SP.V1.P43`
+- Reserved memory (live DT): `ccci_tag_mem = 0xBFFEF000 (64 KiB)`, `ccci = 0xAC000000 (256 MiB)`, `md_smem_ncache = 0x8E000000 (0x170000)`, `ccci_rsv = 0x8C000000 (13 MiB)`
+- Verified XNU `step1` state: `on=1`, `unprot=1`, `boot_stats=0x5443000c`
+- Mailboxes: `AP_CCIF0 = 0x10209000`, `MD_CCIF0 = 0x1020A000`, `MD1_CFG = 0x1020E000`
+
+## Sensors (`SCP`)
+- 24 active hardware sensors on `scp@10500000` (nanohub `IPI_CHRE=24`, shared FIFO `0x4e000000`):
+  - `ACCELEROMETER=1`, `MAGNETIC_FIELD=2`, `ORIENTATION=3`, `GYROSCOPE=4`, `LIGHT/ALS=5`, `PROXIMITY=8`, `STEP_COUNTER=19`

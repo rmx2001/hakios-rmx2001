@@ -22,15 +22,17 @@ iOS 16.5 (XNU `22.5.0`) + DualCore boot manager for Realme 6 (`RMX2001` / `MT678
 | Display (`1080×2400`) | ✅ | `fbscale=2 fbfit=2`, `60 Hz` |
 | Mali-G76 MC4 + DVFS | ✅ | Panfrost/Metal, `850 MHz` GPU, `1.9 GHz` CPU boost, adaptive `wait_job()` |
 | Touch (`NT36672C`) | ✅ | `SPI3` `EVENT_BUF` polling |
-| Buttons / Battery / RTC | ✅ | `MT6359` keys, `BATADC`, UTC clock |
+| Buttons / Battery / RTC | ✅ | `MT6359` keys, `BATADC` (`COUNT_NV=192261`), `VBUS`/`BAT_TEMP`, UTC clock |
 | Speaker Audio | ✅ | `MT6785 AFE` + `AW87339` |
 | Wi-Fi (`MT6631`) | ✅ | 5 GHz WPA2, multicast RX, `wifid` + `mDNSResponder` |
 | Bluetooth | ✅ | Working (`aks_restore` + `keybagd`) |
-| Accelerometer (`SCP`) | ✅ | `scp_step=7` live |
+| Sensors (`SCP`) | 🟡 | Accel live; gyro/mag/ALS/prox/orient queued in `redwood_scp.c` |
+| Vibrator / Torch / HW | 🟡 | `MT6359` vibr, `MT6360` torch, `ACCDET`, `DISP_PWM0`, `therm_ctrl` queued |
 | USB-C Serial (`SSUSB`) | ✅ | CDC-ACM console (`VID_1209:PID_DC01`) + screenshot snap |
-| Sideloading (`lockdownd`) | 🟡 | Daemon running (`62078`); `rapportd` / Wi-Fi pairing WIP |
+| Sideloading | 🟡 | `lockdownd` (`62078`) running; TrollStore `persona 99` (`tsboot`) path identified |
 | Control Center icons | 🟡 | 7 `CAShapeLayer` icons missing under Metal |
-| Cellular (`eccci` / `MD1`) | ⬜ | Register/DT map done; `ccci_step=1` probe next |
+| Cameras (`S5KGW1`/`S5K3P9SP`) | 🟡 | Live `WL2864C` power sequence + IDs verified; `redwood_cam.c` probe queued |
+| Cellular (`eccci` / `MD1`) | 🟡 | `MD1` `on=1 unprot=1 boot_stats=0x5443000c`; `step2` tag dump + `MD_CCIF0` queued |
 
 ## Quick Setup
 
