@@ -194,6 +194,24 @@ ci2c_rd8(unsigned scl, unsigned sda, uint8_t addr, uint8_t reg, uint8_t *val)
 }
 
 static bool
+ci2c_wr8(unsigned scl, unsigned sda, uint8_t addr, uint8_t reg, uint8_t val)
+{
+	uint32_t ms = cg_mode_get(scl), md = cg_mode_get(sda);
+	bool ok = false;
+
+	cg_mode_set(scl, 0);
+	cg_mode_set(sda, 0);
+	ci2c_start(scl, sda);
+	if (ci2c_wr_byte(scl, sda, (uint8_t)(addr << 1)) && ci2c_wr_byte(scl, sda, reg) && ci2c_wr_byte(scl, sda, val)) {
+		ok = true;
+	}
+	ci2c_stop(scl, sda);
+	cg_mode_set(scl, ms);
+	cg_mode_set(sda, md);
+	return ok;
+}
+
+static bool
 ci2c_rd16_be(unsigned scl, unsigned sda, uint8_t addr, uint16_t reg, uint16_t *val)
 {
 	uint32_t ms = cg_mode_get(scl), md = cg_mode_get(sda);
@@ -255,17 +273,28 @@ SYSCTL_DECL(_kern_redwood);
 SYSCTL_PROC(_kern_redwood, OID_AUTO, cam_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
     NULL, 0, sysctl_cam_info, "A", "RMX2001 quad camera hardware probe summary");
 
+static void
+cg_out(unsigned pin, bool high)
+{
+	uint32_t bank = 0x10u * (pin / 32u);
+	uint32_t bit = 1u << (pin % 32u);
+	cg_mode_set(pin, 0);
+	cg_wr(0x004u + bank, bit); /* DIR_SET output */
+	cg_wr((high ? 0x104u : 0x108u) + bank, bit);
+}
+
 void redwood_cam_init(void);
 
 void
 redwood_cam_init(void)
 {
-	uint32_t step = 1;
+	uint32_t step = 1, power_probe = 0;
 	uint16_t vcamio = 0, id0 = 0, id1 = 0, id2 = 0;
 	uint8_t wl_rev = 0, wl_en = 0;
 	bool wl_ok, ok0, ok1, ok2;
 
 	(void)PE_parse_boot_argn("cam_step", &step, sizeof(step));
+	(void)PE_parse_boot_argn("cam_power", &power_probe, sizeof(power_probe));
 	if (step == 0) {
 		return;
 	}
@@ -284,6 +313,30 @@ redwood_cam_init(void)
 	ok0 = ci2c_rd16_be(I2C2_SCL, I2C2_SDA, CAM0_ADDR, 0x0000u, &id0);
 	ok1 = ci2c_rd16_be(I2C4_SCL, I2C4_SDA, CAM1_ADDR, 0x0000u, &id1);
 	ok2 = ci2c_rd16_be(I2C4_SCL, I2C4_SDA, CAM2_ADDR, 0x300Au, &id2);
+
+	/*
+	 * Optional opt-in cam_power=1: replay the exact WL2864C s5kgw1 power-on sequence
+	 * captured from RMX2001 Android dmesg (2026-12-30), read S5KGW1 ID (0x0971),
+	 * then immediately power the rails back off.
+	 *   WL2864C (I2C6 0x29): 0x06=0x80 (LDO4 AVDD2 2.8V), 0x07=0x80 (LDO5 VDDAF 2.8V),
+	 *                        0x0E |= 0x18 (bits 3 & 4 enable)
+	 */
+	if (power_probe != 0 && wl_ok && !ok0) {
+		uint8_t en_was = wl_en;
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x06u, 0x80u);
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x07u, 0x80u);
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, (uint8_t)(en_was | 0x18u));
+		cg_out(123, true); /* cam0_vcamd */
+		delay(2000);
+		cg_out(119, true); /* cam0_rst */
+		delay(5000);
+		ok0 = ci2c_rd16_be(I2C2_SCL, I2C2_SDA, CAM0_ADDR, 0x0000u, &id0);
+		/* Power back down cleanly */
+		cg_out(119, false);
+		cg_out(123, false);
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, en_was);
+		redwood_keep("cam: power_probe s5kgw1 ok=%d id=%#x (expect 0x971)", ok0 ? 1 : 0, id0);
+	}
 
 	snprintf(cam_summary, sizeof(cam_summary),
 	    "vcamio=%#x wl2864=%d(rev=%#x en=%#x) cam0@1a=%d(%#x) cam1@2d=%d(%#x) cam2@10=%d(%#x) g_rst=%u/%u/%u/%u",

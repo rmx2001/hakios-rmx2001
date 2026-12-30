@@ -3,6 +3,7 @@
  *   1. MT6359 ACCDET 3.5 mm headphone jack detect (read-only):
  *        MT6359_ACCDET_CON26 = 0x26bc, EINT0_MEM_IN = bits [7:6]
  *   2. DISP_PWM0 (0x1100e000) hardware backlight snapshot + safe duty adjustment:
+ *        Live Android max_brightness verified: 2047 (11-bit).
  *        Read-only snapshot at boot; writes allowed via kern.redwood.backlight
  *        only if the register block looks active (EN bit 0 == 1) and clamped >= 10%.
  *   3. therm_ctrl@1100b000 read-only snapshot for MT6785 thermal bring-up.
