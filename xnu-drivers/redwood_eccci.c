@@ -24,6 +24,7 @@
  */
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
@@ -61,6 +62,10 @@ extern void redwood_keep(const char *format, ...) __printflike(1, 2);
 #define MD1_CFG_PAGE_PHYS               0x1020E000u
 #define MD1_CFG_BOOT_STATS_OFF          0x0300u
 #define MD1_BOOT_STATS_SELECT_OFF       0x0700u
+#define MD_CCIF0_PHYS                   0x1020A000u
+
+static char md1_status_buf[256] = "not probed";
+static unsigned md1_tags_found;
 
 /* LK reserved-memory regions from RMX2001 live DT */
 #define CCCI_TAG_MEM_PHYS               0xBFFEF000u
@@ -134,6 +139,7 @@ ccci_dump_tags(void)
 		found++;
 	}
 	redwood_keep("eccci: step2 parsed %u tags (next off=%#x)", found, off);
+	md1_tags_found = found;
 
 	/* Peek first words of mblock-20 (MD1 img/reserved) & mblock-19 (SMEM non-cache) */
 	vm_offset_t md_va = ml_io_map(CCCI_MD1_RSV_PHYS, 0x1000u);
@@ -149,6 +155,16 @@ ccci_dump_tags(void)
 		    CCCI_MD1_SMEM_NC_PHYS, sw[0], sw[1], sw[2], sw[3]);
 	}
 }
+
+static int
+sysctl_md1_status(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	return SYSCTL_OUT(req, md1_status_buf, strlen(md1_status_buf) + 1);
+}
+
+SYSCTL_DECL(_kern_redwood);
+SYSCTL_PROC(_kern_redwood, OID_AUTO, md1_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+    NULL, 0, sysctl_md1_status, "A", "MT6785 MD1 MOLY.LR13 ECCCI status");
 
 void redwood_eccci_init(void);
 
@@ -197,26 +213,56 @@ redwood_eccci_init(void)
 
 	if (powered && unprotected) {
 		vm_offset_t ccif0 = ml_io_map(AP_CCIF0_PHYS, 0x1000u);
+		vm_offset_t md_ccif0 = ml_io_map(MD_CCIF0_PHYS, 0x1000u);
 		vm_offset_t md1_cfg = ml_io_map(MD1_CFG_PAGE_PHYS, 0x1000u);
 		if (ccif0 != 0 && md1_cfg != 0) {
-			redwood_keep("eccci: CCIF0 con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x",
-			    ccci_rd(ccif0, APCCIF_CON), ccci_rd(ccif0, APCCIF_BUSY),
+			uint32_t bs = ccci_rd(md1_cfg, MD1_CFG_BOOT_STATS_OFF);
+			uint32_t bsel = ccci_rd(md1_cfg, MD1_BOOT_STATS_SELECT_OFF);
+			uint32_t busy = ccci_rd(ccif0, APCCIF_BUSY);
+			uint32_t rch = ccci_rd(ccif0, APCCIF_RCHNUM);
+			uint32_t md_busy = md_ccif0 ? ccci_rd(md_ccif0, APCCIF_BUSY) : 0;
+			uint32_t md_rch = md_ccif0 ? ccci_rd(md_ccif0, APCCIF_RCHNUM) : 0;
+			redwood_keep("eccci: AP_CCIF0 con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x",
+			    ccci_rd(ccif0, APCCIF_CON), busy,
 			    ccci_rd(ccif0, APCCIF_START), ccci_rd(ccif0, APCCIF_TCHNUM),
-			    ccci_rd(ccif0, APCCIF_RCHNUM), ccci_rd(ccif0, APCCIF_ACK));
+			    rch, ccci_rd(ccif0, APCCIF_ACK));
+			if (md_ccif0 != 0) {
+				redwood_keep("eccci: MD_CCIF0 con=%#x busy=%#x start=%#x tch=%#x rch=%#x ack=%#x",
+				    ccci_rd(md_ccif0, APCCIF_CON), md_busy,
+				    ccci_rd(md_ccif0, APCCIF_START), ccci_rd(md_ccif0, APCCIF_TCHNUM),
+				    md_rch, ccci_rd(md_ccif0, APCCIF_ACK));
+			}
 			redwood_keep("eccci: MD1 boot_stats=%#x sel=%#x ch0=%#x %#x %#x %#x",
-			    ccci_rd(md1_cfg, MD1_CFG_BOOT_STATS_OFF),
-			    ccci_rd(md1_cfg, MD1_BOOT_STATS_SELECT_OFF),
+			    bs, bsel,
 			    ccci_rd(ccif0, APCCIF_CHDATA + 0),
 			    ccci_rd(ccif0, APCCIF_CHDATA + 4),
 			    ccci_rd(ccif0, APCCIF_CHDATA + 8),
 			    ccci_rd(ccif0, APCCIF_CHDATA + 12));
+			snprintf(md1_status_buf, sizeof(md1_status_buf),
+			    "on=%d unprot=%d boot_stats=%#x sel=%#x ap_ccif=%#x/%#x md_ccif=%#x/%#x tags=%u",
+			    1, 1, bs, bsel, busy, rch, md_busy, md_rch, md1_tags_found);
 		}
 	} else {
 		redwood_keep("eccci: MD1 is %s; skipping CCIF0/boot_stats reads safely",
 		    !powered ? "powered OFF" : "bus-protected");
+		snprintf(md1_status_buf, sizeof(md1_status_buf),
+		    "on=%d unprot=%d pwr=%#x/%#x", powered ? 1 : 0, unprotected ? 1 : 0, pwr1, pwr2);
 	}
 
 	if (step >= 2) {
 		ccci_dump_tags();
+		if (powered && unprotected) {
+			vm_offset_t md1_cfg = ml_io_map(MD1_CFG_PAGE_PHYS, 0x1000u);
+			vm_offset_t ccif0 = ml_io_map(AP_CCIF0_PHYS, 0x1000u);
+			vm_offset_t md_ccif0 = ml_io_map(MD_CCIF0_PHYS, 0x1000u);
+			uint32_t bs = md1_cfg ? ccci_rd(md1_cfg, MD1_CFG_BOOT_STATS_OFF) : 0;
+			uint32_t busy = ccif0 ? ccci_rd(ccif0, APCCIF_BUSY) : 0;
+			uint32_t rch = ccif0 ? ccci_rd(ccif0, APCCIF_RCHNUM) : 0;
+			uint32_t md_busy = md_ccif0 ? ccci_rd(md_ccif0, APCCIF_BUSY) : 0;
+			uint32_t md_rch = md_ccif0 ? ccci_rd(md_ccif0, APCCIF_RCHNUM) : 0;
+			snprintf(md1_status_buf, sizeof(md1_status_buf),
+			    "on=1 unprot=1 boot_stats=%#x ap_ccif=%#x/%#x md_ccif=%#x/%#x tags=%u",
+			    bs, busy, rch, md_busy, md_rch, md1_tags_found);
+		}
 	}
 }

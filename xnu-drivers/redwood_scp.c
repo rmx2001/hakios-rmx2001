@@ -80,7 +80,68 @@ rd(vm_offset_t base, uint32_t offset)
 
 static vm_offset_t scp_cfg, scp_infra, scp_tcm;
 static unsigned scp_said;
-static vm_offset_t scp_fifo;            /* the hub's DRAM FIFO, once step 6 has given it one */               /* messages said so far: the first 40, then none (scp_step=7 runs for good) */
+static vm_offset_t scp_fifo;            /* the hub's DRAM FIFO, once step 6 has given it one */
+
+/* Multi-sensor latest sample cache parsed from scp_fifo (MT6785 nanohub SENSOR_TYPE_*) */
+struct scp_vec3 {
+	int32_t x, y, z;
+	uint32_t count;
+};
+static struct scp_vec3 scp_accel_last, scp_gyro_last, scp_mag_last, scp_orient_last;
+static int32_t scp_als_last;
+static uint32_t scp_als_count;
+static int32_t scp_prox_last;
+static uint32_t scp_prox_count;
+static uint32_t scp_fifo_last_wp;
+
+static void
+scp_drain_fifo(void)
+{
+	if (scp_fifo == 0) {
+		return;
+	}
+	uint32_t wp = ((volatile uint32_t *)scp_fifo)[1];
+	uint32_t fsz = ((volatile uint32_t *)scp_fifo)[2];
+	if (fsz < 44 || wp == scp_fifo_last_wp) {
+		return;
+	}
+	uint32_t pos = scp_fifo_last_wp;
+	unsigned guard = 0;
+	while (pos != wp && guard++ < 512) {
+		uint32_t at = 16u + (pos % fsz);
+		uint8_t stype = *(volatile uint8_t *)(scp_fifo + at);
+		int32_t x = *(volatile int32_t *)(scp_fifo + at + 12);
+		int32_t y = *(volatile int32_t *)(scp_fifo + at + 16);
+		int32_t z = *(volatile int32_t *)(scp_fifo + at + 20);
+		switch (stype) {
+		case 1: /* SENSOR_TYPE_ACCELEROMETER */
+			scp_accel_last.x = x; scp_accel_last.y = y; scp_accel_last.z = z; scp_accel_last.count++;
+			break;
+		case 2: /* SENSOR_TYPE_MAGNETIC_FIELD */
+			scp_mag_last.x = x; scp_mag_last.y = y; scp_mag_last.z = z; scp_mag_last.count++;
+			break;
+		case 3: /* SENSOR_TYPE_ORIENTATION */
+			scp_orient_last.x = x; scp_orient_last.y = y; scp_orient_last.z = z; scp_orient_last.count++;
+			break;
+		case 4: /* SENSOR_TYPE_GYROSCOPE */
+			scp_gyro_last.x = x; scp_gyro_last.y = y; scp_gyro_last.z = z; scp_gyro_last.count++;
+			break;
+		case 5: /* SENSOR_TYPE_LIGHT (ALS) */
+			scp_als_last = x; scp_als_count++;
+			break;
+		case 8: /* SENSOR_TYPE_PROXIMITY */
+			scp_prox_last = x; scp_prox_count++;
+			break;
+		default:
+			break;
+		}
+		pos += 44u;
+		if (pos >= fsz) {
+			pos -= fsz;
+		}
+	}
+	scp_fifo_last_wp = wp;
+}               /* messages said so far: the first 40, then none (scp_step=7 runs for good) */
 
 static bool
 scp_awake(unsigned which)               /* 0 lock, 1 unlock */
@@ -457,8 +518,13 @@ scp_bring_up(uint32_t step)
 			((volatile uint32_t *)fifo)[3] = 0;
 			__asm__ volatile ("dsb sy" ::: "memory");
 			scp_sensor_request("the DRAM FIFO (SET_CONFIG)", set_config, 8);
-			nanohub_config(1, 1, 50 * 1024, 1);
+			nanohub_config(1, 1, 50 * 1024, 1); /* ACCEL 50 Hz */
+			nanohub_config(4, 1, 50 * 1024, 2); /* GYRO 50 Hz */
+			nanohub_config(2, 1, 25 * 1024, 3); /* MAG 25 Hz */
+			nanohub_config(5, 1, 10 * 1024, 4); /* LIGHT/ALS 10 Hz */
+			nanohub_config(8, 1, 10 * 1024, 5); /* PROXIMITY 10 Hz */
 			scp_take_messages("after the config", 1000);
+			scp_drain_fifo();
 			for (unsigned n = 0; n < 2; n++) {
 				uint32_t wp = ((volatile uint32_t *)fifo)[1], at;
 
@@ -497,7 +563,11 @@ accel_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 {
 	char text[64] = "none";
 
-	if (scp_fifo != 0) {
+	scp_drain_fifo();
+	if (scp_accel_last.count > 0) {
+		snprintf(text, sizeof(text), "%d %d %d %u", scp_accel_last.x, scp_accel_last.y,
+		    scp_accel_last.z, scp_accel_last.count);
+	} else if (scp_fifo != 0) {
 		uint32_t wp = ((volatile uint32_t *)scp_fifo)[1], at = 16 + (wp >= 44 ? wp - 44 : 0);
 
 		snprintf(text, sizeof(text), "%d %d %d %u", *(volatile int32_t *)(scp_fifo + at + 12),
@@ -505,9 +575,72 @@ accel_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 	}
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
+static int
+gyro_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[64] = "none";
+	scp_drain_fifo();
+	if (scp_gyro_last.count > 0) {
+		snprintf(text, sizeof(text), "%d %d %d %u", scp_gyro_last.x, scp_gyro_last.y,
+		    scp_gyro_last.z, scp_gyro_last.count);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static int
+mag_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[64] = "none";
+	scp_drain_fifo();
+	if (scp_mag_last.count > 0) {
+		snprintf(text, sizeof(text), "%d %d %d %u", scp_mag_last.x, scp_mag_last.y,
+		    scp_mag_last.z, scp_mag_last.count);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static int
+orient_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[64] = "none";
+	scp_drain_fifo();
+	if (scp_orient_last.count > 0) {
+		snprintf(text, sizeof(text), "%d %d %d %u", scp_orient_last.x, scp_orient_last.y,
+		    scp_orient_last.z, scp_orient_last.count);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static int
+als_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[48] = "none";
+	scp_drain_fifo();
+	if (scp_als_count > 0) {
+		snprintf(text, sizeof(text), "%d %u", scp_als_last, scp_als_count);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static int
+prox_sample(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[48] = "none";
+	scp_drain_fifo();
+	if (scp_prox_count > 0) {
+		snprintf(text, sizeof(text), "%d %u", scp_prox_last, scp_prox_count);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
 SYSCTL_DECL(_kern_redwood);
 SYSCTL_PROC(_kern_redwood, OID_AUTO, accel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     accel_sample, "A", "");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, gyro, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    gyro_sample, "A", "");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, mag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    mag_sample, "A", "");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, orient, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    orient_sample, "A", "");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    als_sample, "A", "");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, prox, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    prox_sample, "A", "");
 
 /*
  * kern.redwood.orientation_state: where backboardd's orientation feed is (userland/src/inject.c,
@@ -528,6 +661,7 @@ scp_thread(__unused void *parameter, __unused wait_result_t result)
 	redwood_keep("scp: step 7: the hub runs; its messages taken every 10 ms from now on (kern.redwood.accel)");
 	for (;;) {
 		scp_take_messages(NULL, 10);
+		scp_drain_fifo();
 		if ((rd(scp_cfg, SCP_A_TO_HOST_REG) & 0x100) != 0) {
 			redwood_keep("scp: step 7: the SCP's watchdog fired (to host %#x): stopped", rd(scp_cfg, SCP_A_TO_HOST_REG));
 			break;

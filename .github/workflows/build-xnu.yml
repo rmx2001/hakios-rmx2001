@@ -114,6 +114,10 @@ jobs:
           for entry, anchor in [
               ("bsd/dev/redwood_usbserial.c\tstandard\n", "bsd/dev/redwood_emmc.c\tstandard\n"),
               ("bsd/dev/redwood_eccci.c\tstandard\n", "bsd/dev/redwood_scp.c\tstandard\n"),
+              ("bsd/dev/redwood_vibr.c\tstandard\n", "bsd/dev/redwood_eccci.c\tstandard\n"),
+              ("bsd/dev/redwood_torch.c\tstandard\n", "bsd/dev/redwood_vibr.c\tstandard\n"),
+              ("bsd/dev/redwood_hw.c\tstandard\n", "bsd/dev/redwood_torch.c\tstandard\n"),
+              ("bsd/dev/redwood_cam.c\tstandard\n", "bsd/dev/redwood_hw.c\tstandard\n"),
               ("bsd/dev/begonia_ufs.c\t\tstandard\n", None),
           ]:
               name = entry.split("\t")[0]
@@ -136,6 +140,14 @@ jobs:
               inp = inp.replace("\tredwood_scp_init();\n",
                                 "\tredwood_scp_init();\n\textern void redwood_eccci_init(void);\n\tredwood_eccci_init();\n", 1)
               print("Wired redwood_eccci_init()")
+          if "redwood_vibr_init();" not in inp:
+              inp = inp.replace("\tredwood_eccci_init();\n",
+                                "\tredwood_eccci_init();\n"
+                                "\textern void redwood_vibr_init(void);\n\tredwood_vibr_init();\n"
+                                "\textern void redwood_torch_init(void);\n\tredwood_torch_init();\n"
+                                "\textern void redwood_hw_init(void);\n\tredwood_hw_init();\n"
+                                "\textern void redwood_cam_init(void);\n\tredwood_cam_init();\n", 1)
+              print("Wired vibr/torch/hw/cam init()")
           inp_p.write_text(inp)
 
           # Add lock-free usb_tap ring buffer in osfmk/arm64/loader_return.c for redwood_usbserial.c
