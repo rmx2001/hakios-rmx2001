@@ -41,7 +41,14 @@ extern void delay(int usec);
 #define PWRAP_WACS2_VLDCLR      0xc28
 #define PWRAP_FSM(r)            (((r) >> 16) & 7u)
 
-#define MT6359_LDO_VCAMIO_CON0  0x1cb0u
+#define MT6359_LDO_VCAMIO_CON0  0x1c4au
+#define MT6359_VCAMIO_ANA_CON0  0x2014u
+#define TOPCKGEN_BASE           0x10000000ULL
+#define TOPCK_CLK_UPDATE        0x004u
+#define TOPCK_CLK_CFG_4         0x060u
+#define TOPCK_CLK_CFG_4_SET     0x064u
+#define TOPCK_CLK_CFG_4_CLR     0x068u
+#define CMMCLK0_GPIO            116u
 
 #define I2C6_SCL                45u
 #define I2C6_SDA                46u
@@ -263,6 +270,31 @@ cam_pmic_rd(uint32_t reg, uint16_t *out)
 	return ok;
 }
 
+static bool
+cam_pmic_wr(uint32_t reg, uint16_t val)
+{
+	bool ok = false;
+
+	if (c_pwrap == NULL) {
+		return false;
+	}
+	redwood_pwrap_lock();
+	for (uint32_t i = 0; i < 200000; i++) {
+		if (PWRAP_FSM(c_pwrap[PWRAP_WACS2_RDATA / 4]) == 0) {
+			c_pwrap[PWRAP_WACS2_CMD / 4] = (1u << 31) | ((reg >> 1) << 16) | val;
+			for (uint32_t t = 0; t < 200000; t++) {
+				if (PWRAP_FSM(c_pwrap[PWRAP_WACS2_RDATA / 4]) == 0) {
+					ok = true;
+					break;
+				}
+			}
+			break;
+		}
+	}
+	redwood_pwrap_unlock();
+	return ok;
+}
+
 static int
 sysctl_cam_info(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -288,8 +320,8 @@ void redwood_cam_init(void);
 void
 redwood_cam_init(void)
 {
-	uint32_t step = 1, power_probe = 0;
-	uint16_t vcamio = 0, id0 = 0, id1 = 0, id2 = 0;
+	uint32_t step = 1, power_probe = 1;
+	uint16_t vcamio = 0, vcamio_ana = 0, id0 = 0, id1 = 0, id2 = 0;
 	uint8_t wl_rev = 0, wl_en = 0;
 	bool wl_ok, ok0, ok1, ok2;
 
@@ -306,6 +338,7 @@ redwood_cam_init(void)
 	}
 
 	(void)cam_pmic_rd(MT6359_LDO_VCAMIO_CON0, &vcamio);
+	(void)cam_pmic_rd(MT6359_VCAMIO_ANA_CON0, &vcamio_ana);
 	wl_ok = ci2c_rd8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x00u, &wl_rev);
 	if (wl_ok) {
 		(void)ci2c_rd8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, &wl_en);
@@ -315,32 +348,59 @@ redwood_cam_init(void)
 	ok2 = ci2c_rd16_be(I2C4_SCL, I2C4_SDA, CAM2_ADDR, 0x300Au, &id2);
 
 	/*
-	 * Optional opt-in cam_power=1: replay the exact WL2864C s5kgw1 power-on sequence
-	 * captured from RMX2001 Android dmesg (2026-12-30), read S5KGW1 ID (0x0971),
-	 * then immediately power the rails back off.
-	 *   WL2864C (I2C6 0x29): 0x06=0x80 (LDO4 AVDD2 2.8V), 0x07=0x80 (LDO5 VDDAF 2.8V),
-	 *                        0x0E |= 0x18 (bits 3 & 4 enable)
+	 * Brief S5KGW1 ID probe (cam_power=0 disables):
+	 *   1. MT6359 VCAMIO 1.8V (0x2014 VOSEL=0xC, 0x1c4a EN=1)
+	 *   2. WL2864C (I2C6 0x29): 0x06=0x80 (AVDD2 2.8V), 0x07=0x80 (VDDAF 2.8V), 0x0E|=0x18
+	 *   3. cam0_vcamd GPIO123=1, CMMCLK0 GPIO116=mode1 (TOPCKGEN CK_CFG_4 camtg=1 24 MHz)
+	 *   4. cam0_rst GPIO119=1, read S5KGW1 ID (0x0000/0x0001 -> expect 0x0971)
+	 *   5. Restore all rails, clocks, and GPIOs cleanly back to their original state.
 	 */
 	if (power_probe != 0 && wl_ok && !ok0) {
 		uint8_t en_was = wl_en;
+		uint32_t mclk_mode_was = cg_mode_get(CMMCLK0_GPIO);
+		uint32_t ck4_was = 0;
+		volatile uint32_t *topck = (volatile uint32_t *)ml_io_map(TOPCKGEN_BASE, 0x1000u);
+
+		if (topck != NULL) {
+			ck4_was = topck[TOPCK_CLK_CFG_4 / 4];
+			/* Select univpll_192m_d8 (24 MHz) for TOP_MUX_CAMTG (bits 2:0 = 1, clear PDN bit 7) */
+			topck[TOPCK_CLK_CFG_4_CLR / 4] = 0x87u;
+			topck[TOPCK_CLK_CFG_4_SET / 4] = 0x01u;
+			topck[TOPCK_CLK_UPDATE / 4] = (1u << 16);
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+		cg_mode_set(CMMCLK0_GPIO, 1); /* CMMCLK0 */
+		(void)cam_pmic_wr(MT6359_VCAMIO_ANA_CON0, (uint16_t)((vcamio_ana & ~0x0F00u) | 0x0C00u));
+		(void)cam_pmic_wr(MT6359_LDO_VCAMIO_CON0, (uint16_t)(vcamio | 0x0001u));
 		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x06u, 0x80u);
 		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x07u, 0x80u);
 		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, (uint8_t)(en_was | 0x18u));
 		cg_out(123, true); /* cam0_vcamd */
-		delay(2000);
+		delay(3000);
 		cg_out(119, true); /* cam0_rst */
-		delay(5000);
+		delay(6000);
 		ok0 = ci2c_rd16_be(I2C2_SCL, I2C2_SDA, CAM0_ADDR, 0x0000u, &id0);
-		/* Power back down cleanly */
+
+		/* Restore original state cleanly */
 		cg_out(119, false);
 		cg_out(123, false);
 		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, en_was);
-		redwood_keep("cam: power_probe s5kgw1 ok=%d id=%#x (expect 0x971)", ok0 ? 1 : 0, id0);
+		(void)cam_pmic_wr(MT6359_LDO_VCAMIO_CON0, vcamio);
+		(void)cam_pmic_wr(MT6359_VCAMIO_ANA_CON0, vcamio_ana);
+		cg_mode_set(CMMCLK0_GPIO, mclk_mode_was);
+		if (topck != NULL) {
+			topck[TOPCK_CLK_CFG_4_CLR / 4] = 0xFFu;
+			topck[TOPCK_CLK_CFG_4_SET / 4] = ck4_was & 0xFFu;
+			topck[TOPCK_CLK_UPDATE / 4] = (1u << 16);
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+		redwood_keep("cam: power_probe s5kgw1 ok=%d id=%#x (expect 0x971) vcamio=%#x/%#x",
+		    ok0 ? 1 : 0, id0, vcamio, vcamio_ana);
 	}
 
 	snprintf(cam_summary, sizeof(cam_summary),
-	    "vcamio=%#x wl2864=%d(rev=%#x en=%#x) cam0@1a=%d(%#x) cam1@2d=%d(%#x) cam2@10=%d(%#x) g_rst=%u/%u/%u/%u",
-	    vcamio, wl_ok ? 1 : 0, wl_rev, wl_en,
+	    "vcamio=%#x/%#x wl2864=%d(rev=%#x en=%#x) cam0@1a=%d(%#x) cam1@2d=%d(%#x) cam2@10=%d(%#x) g_rst=%u/%u/%u/%u",
+	    vcamio, vcamio_ana, wl_ok ? 1 : 0, wl_rev, wl_en,
 	    ok0 ? 1 : 0, id0, ok1 ? 1 : 0, id1, ok2 ? 1 : 0, id2,
 	    cg_in(119) ? 1 : 0, cg_in(123) ? 1 : 0, cg_in(124) ? 1 : 0, cg_in(197) ? 1 : 0);
 	redwood_keep("cam: %s", cam_summary);
