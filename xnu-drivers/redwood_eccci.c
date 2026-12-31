@@ -83,7 +83,7 @@ struct ccci_lk_tag_hdr {
 static inline uint32_t
 ccci_rd(vm_offset_t base, uint32_t off)
 {
-	return *(volatile uint32_t *)(base + off);
+	return *(const volatile uint32_t *)(base + off);
 }
 
 static void
@@ -95,25 +95,35 @@ ccci_dump_tags(void)
 		return;
 	}
 
-	const uint8_t *p = (const uint8_t *)tag_va;
-	const volatile uint32_t *w = (const volatile uint32_t *)tag_va;
-	for (unsigned row = 0; row < 4; row++) {
-		unsigned b = row * 8;
-		uint32_t a0 = w[b + 0], a1 = w[b + 1], a2 = w[b + 2], a3 = w[b + 3];
-		uint32_t a4 = w[b + 4], a5 = w[b + 5], a6 = w[b + 6], a7 = w[b + 7];
+	/* Dump first 256 B using strictly 32-bit volatile reads (Device-nGnRnE safe). */
+	for (unsigned row = 0; row < 8; row++) {
+		uint32_t off_r = row * 32u;
+		uint32_t a0 = ccci_rd(tag_va, off_r + 0);
+		uint32_t a1 = ccci_rd(tag_va, off_r + 4);
+		uint32_t a2 = ccci_rd(tag_va, off_r + 8);
+		uint32_t a3 = ccci_rd(tag_va, off_r + 12);
+		uint32_t a4 = ccci_rd(tag_va, off_r + 16);
+		uint32_t a5 = ccci_rd(tag_va, off_r + 20);
+		uint32_t a6 = ccci_rd(tag_va, off_r + 24);
+		uint32_t a7 = ccci_rd(tag_va, off_r + 28);
 		redwood_keep("eccci: tag+%#02x: %08x %08x %08x %08x %08x %08x %08x %08x",
-		    b * 4, a0, a1, a2, a3, a4, a5, a6, a7);
+		    off_r, a0, a1, a2, a3, a4, a5, a6, a7);
 	}
 
-	/* Walk up to 24 LK tags (stop on empty/invalid entry) */
+	/* Walk up to 24 LK tags using strictly 32-bit volatile reads. */
 	uint32_t off = 0;
 	unsigned found = 0;
 	while (off + sizeof(struct ccci_lk_tag_hdr) <= 0x2000u && found < 24) {
+		uint32_t h[4];
 		char nm[17];
 		uint32_t sz, rsv;
 		bool printable = true;
 
-		memcpy(nm, p + off, 16);
+		h[0] = ccci_rd(tag_va, off + 0);
+		h[1] = ccci_rd(tag_va, off + 4);
+		h[2] = ccci_rd(tag_va, off + 8);
+		h[3] = ccci_rd(tag_va, off + 12);
+		memcpy(nm, h, 16);
 		nm[16] = '\0';
 		if (nm[0] == '\0' || (uint8_t)nm[0] < 0x20 || (uint8_t)nm[0] > 0x7e) {
 			break;
@@ -127,17 +137,17 @@ ccci_dump_tags(void)
 		if (!printable) {
 			break;
 		}
-		sz = *(const uint32_t *)(p + off + 16);
-		rsv = *(const uint32_t *)(p + off + 20);
+		sz = ccci_rd(tag_va, off + 16);
+		rsv = ccci_rd(tag_va, off + 20);
 		if (sz > 0x1000u || off + sizeof(struct ccci_lk_tag_hdr) + sz > 0x2000u) {
 			redwood_keep("eccci: tag '%s' bad sz=%#x rsv=%#x", nm, sz, rsv);
 			break;
 		}
-		const uint32_t *val = (const uint32_t *)(p + off + sizeof(struct ccci_lk_tag_hdr));
-		uint32_t v0 = sz >= 4 ? val[0] : 0;
-		uint32_t v1 = sz >= 8 ? val[1] : 0;
-		uint32_t v2 = sz >= 12 ? val[2] : 0;
-		uint32_t v3 = sz >= 16 ? val[3] : 0;
+		uint32_t voff = off + (uint32_t)sizeof(struct ccci_lk_tag_hdr);
+		uint32_t v0 = sz >= 4 ? ccci_rd(tag_va, voff + 0) : 0;
+		uint32_t v1 = sz >= 8 ? ccci_rd(tag_va, voff + 4) : 0;
+		uint32_t v2 = sz >= 12 ? ccci_rd(tag_va, voff + 8) : 0;
+		uint32_t v3 = sz >= 16 ? ccci_rd(tag_va, voff + 12) : 0;
 		redwood_keep("eccci: tag[%u] '%s' sz=%u: %08x %08x %08x %08x",
 		    found, nm, sz, v0, v1, v2, v3);
 		off += (uint32_t)sizeof(struct ccci_lk_tag_hdr) + ((sz + 3u) & ~3u);
@@ -149,15 +159,17 @@ ccci_dump_tags(void)
 	/* Peek first words of mblock-20 (MD1 img/reserved) & mblock-19 (SMEM non-cache) */
 	vm_offset_t md_va = ml_io_map(CCCI_MD1_RSV_PHYS, 0x1000u);
 	if (md_va != 0) {
-		const uint32_t *mw = (const uint32_t *)md_va;
 		redwood_keep("eccci: md1_rsv @%#x: %08x %08x %08x %08x",
-		    CCCI_MD1_RSV_PHYS, mw[0], mw[1], mw[2], mw[3]);
+		    CCCI_MD1_RSV_PHYS,
+		    ccci_rd(md_va, 0), ccci_rd(md_va, 4),
+		    ccci_rd(md_va, 8), ccci_rd(md_va, 12));
 	}
 	vm_offset_t sm_va = ml_io_map(CCCI_MD1_SMEM_NC_PHYS, 0x1000u);
 	if (sm_va != 0) {
-		const uint32_t *sw = (const uint32_t *)sm_va;
 		redwood_keep("eccci: smem_nc @%#x: %08x %08x %08x %08x",
-		    CCCI_MD1_SMEM_NC_PHYS, sw[0], sw[1], sw[2], sw[3]);
+		    CCCI_MD1_SMEM_NC_PHYS,
+		    ccci_rd(sm_va, 0), ccci_rd(sm_va, 4),
+		    ccci_rd(sm_va, 8), ccci_rd(sm_va, 12));
 	}
 }
 
