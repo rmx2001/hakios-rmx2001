@@ -144,10 +144,12 @@ jobs:
               inp = inp.replace("\tredwood_eccci_init();\n",
                                 "\tredwood_eccci_init();\n"
                                 "\textern void redwood_vibr_init(void);\n\tredwood_vibr_init();\n"
-                                "\textern void redwood_torch_init(void);\n\tredwood_torch_init();\n"
                                 "\textern void redwood_hw_init(void);\n\tredwood_hw_init();\n"
                                 "\textern void redwood_cam_init(void);\n\tredwood_cam_init();\n", 1)
-              print("Wired vibr/torch/hw/cam init()")
+              if "redwood_torch_init();" not in inp:
+                  inp = inp.replace("\tredwood_vibr_init();\n",
+                                    "\tredwood_vibr_init();\n\textern void redwood_torch_init(void);\n\tredwood_torch_init();\n", 1)
+              print("Wired vibr/hw/cam (and torch if missing) init()")
           inp_p.write_text(inp)
 
           # Add lock-free usb_tap ring buffer in osfmk/arm64/loader_return.c for redwood_usbserial.c
