@@ -281,6 +281,17 @@ redwood_eccci_init(void)
 			    ccci_rd(ccif0, APCCIF_CHDATA + 4),
 			    ccci_rd(ccif0, APCCIF_CHDATA + 8),
 			    ccci_rd(ccif0, APCCIF_CHDATA + 12));
+			if (md_ccif0 != 0) {
+				redwood_keep("eccci: MD_CCIF0 ch0=%#x %#x %#x %#x ch4=%#x %#x %#x %#x",
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 0),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 4),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 8),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 12),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 16),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 20),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 24),
+				    ccci_rd(md_ccif0, APCCIF_CHDATA + 28));
+			}
 			if (go != 0 && bvec_va != 0 && (bvec & 1u) == 0) {
 				ccci_wr(bvec_va, MD_BOOT_VECTOR_EN_OFF, 1u);
 				for (int i = 0; i < 10; i++) {

@@ -53,15 +53,15 @@ main(void)
 	memset(&info, 0, sizeof(info));
 	info.persona_info_version = PERSONA_INFO_V2;
 	info.persona_type = PERSONA_SYSTEM_PROXY;
-	info.persona_uid = 99;
+	info.persona_uid = 501;
 	strlcpy(info.persona_name, "system_proxy", sizeof(info.persona_name));
 
 	uint32_t out_id = 0;
 	rc = syscall(SYS_persona_nr, PERSONA_OP_ALLOC, 0, &info, &out_id, NULL, NULL);
 	if (rc != 0) {
-		printf("!tsboot: kpersona_alloc(type=6, uid=99) failed rc=%d errno=%d\n", rc, errno);
+		printf("!tsboot: kpersona_alloc(type=6, uid=501) failed rc=%d errno=%d\n", rc, errno);
 		return 1;
 	}
-	printf("!tsboot: allocated system-proxy persona id=%u (type=6, uid=99)\n", out_id);
+	printf("!tsboot: allocated system-proxy persona id=%u (type=6, uid=501)\n", out_id);
 	return 0;
 }

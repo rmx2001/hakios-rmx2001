@@ -372,13 +372,38 @@ redwood_cam_init(void)
 		cg_mode_set(CMMCLK0_GPIO, 1); /* CMMCLK0 */
 		(void)cam_pmic_wr(MT6359_VCAMIO_ANA_CON0, (uint16_t)((vcamio_ana & ~0x0F00u) | 0x0C00u));
 		(void)cam_pmic_wr(MT6359_LDO_VCAMIO_CON0, (uint16_t)(vcamio | 0x0001u));
-		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x06u, 0x80u);
-		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x07u, 0x80u);
-		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, (uint8_t)(en_was | 0x18u));
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x05u, 0x80u); /* AVDD1 2.8V */
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x06u, 0x80u); /* AVDD2 2.8V */
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x07u, 0x80u); /* VDDAF 2.8V */
+		(void)ci2c_wr8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, (uint8_t)(en_was | 0x1Cu));
 		cg_out(123, true); /* cam0_vcamd */
-		delay(3000);
+		delay(5000);
 		cg_out(119, true); /* cam0_rst */
-		delay(6000);
+		delay(15000);
+
+		uint16_t vcamio_rb = 0;
+		uint8_t wl_en_rb = 0;
+		(void)cam_pmic_rd(MT6359_LDO_VCAMIO_CON0, &vcamio_rb);
+		(void)ci2c_rd8(I2C6_SCL, I2C6_SDA, WL2864_ADDR, 0x0Eu, &wl_en_rb);
+
+		/* Scan I2C2 (GPIO 112/113) for any ACKing 7-bit address while powered */
+		char hits[64];
+		int hlen = 0;
+		hits[0] = '\0';
+		uint32_t m112 = cg_mode_get(I2C2_SCL), m113 = cg_mode_get(I2C2_SDA);
+		cg_mode_set(I2C2_SCL, 0);
+		cg_mode_set(I2C2_SDA, 0);
+		for (uint8_t a = 0x08u; a <= 0x77u; a++) {
+			ci2c_start(I2C2_SCL, I2C2_SDA);
+			bool ack = ci2c_wr_byte(I2C2_SCL, I2C2_SDA, (uint8_t)(a << 1));
+			ci2c_stop(I2C2_SCL, I2C2_SDA);
+			if (ack && hlen < (int)sizeof(hits) - 6) {
+				hlen += snprintf(hits + hlen, sizeof(hits) - (size_t)hlen, "%#x ", a);
+			}
+		}
+		cg_mode_set(I2C2_SCL, m112);
+		cg_mode_set(I2C2_SDA, m113);
+
 		ok0 = ci2c_rd16_be(I2C2_SCL, I2C2_SDA, CAM0_ADDR, 0x0000u, &id0);
 
 		/* Restore original state cleanly */
@@ -394,8 +419,8 @@ redwood_cam_init(void)
 			topck[TOPCK_CLK_UPDATE / 4] = (1u << 16);
 			__asm__ volatile ("dsb sy" ::: "memory");
 		}
-		redwood_keep("cam: power_probe s5kgw1 ok=%d id=%#x (expect 0x971) vcamio=%#x/%#x",
-		    ok0 ? 1 : 0, id0, vcamio, vcamio_ana);
+		redwood_keep("cam: power_probe s5kgw1 ok=%d id=%#x vcamio=%#x->%#x wl_en=%#x->%#x i2c2_hits=[%s]",
+		    ok0 ? 1 : 0, id0, vcamio, vcamio_rb, en_was, wl_en_rb, hits[0] ? hits : "none");
 	}
 
 	snprintf(cam_summary, sizeof(cam_summary),
