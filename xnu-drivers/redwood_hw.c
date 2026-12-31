@@ -148,7 +148,7 @@ sysctl_hw_info(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 SYSCTL_DECL(_kern_redwood);
 SYSCTL_PROC(_kern_redwood, OID_AUTO, headset, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
     NULL, 0, sysctl_headset, "A", "MT6359 ACCDET 3.5mm jack state");
-SYSCTL_PROC(_kern_redwood, OID_AUTO, backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+SYSCTL_PROC(_kern_redwood, OID_AUTO, pwm_backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
     NULL, 0, sysctl_backlight, "I", "MT6785 DISP_PWM0 backlight duty (10..100%)");
 SYSCTL_PROC(_kern_redwood, OID_AUTO, hw_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
     NULL, 0, sysctl_hw_info, "A", "MT6785 misc hardware snapshot");
