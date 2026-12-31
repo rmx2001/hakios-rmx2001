@@ -73,12 +73,14 @@ static unsigned md1_tags_found;
 #define CCCI_MD1_RSV_PHYS               0x8C000000u
 #define CCCI_MD1_SMEM_NC_PHYS           0x8E000000u
 
-/* MediaTek LK ccci tag header: char name[16]; uint32_t size; uint32_t pad; */
-struct ccci_lk_tag_hdr {
-	char name[16];
-	uint32_t size;
-	uint32_t reserved;
-};
+/* MediaTek LK ccci tag header (verified live on RMX2001 / MOLY.LR13):
+ *   +0x00: char     tag_name[64];   (NUL-terminated; tail bytes uninitialized)
+ *   +0x40: uint32_t data_offset;    (offset from tag_mem base to tag payload)
+ *   +0x44: uint32_t data_size;      (payload byte length)
+ *   +0x48: uint32_t next_tag_off;   (offset from tag_mem base to next tag)
+ */
+#define CCCI_TAG_HDR_SIZE               0x4Cu
+#define CCCI_TAG_MAX_MEM                0x10000u
 
 static inline uint32_t
 ccci_rd(vm_offset_t base, uint32_t off)
@@ -89,47 +91,31 @@ ccci_rd(vm_offset_t base, uint32_t off)
 static void
 ccci_dump_tags(void)
 {
-	vm_offset_t tag_va = ml_io_map(CCCI_TAG_MEM_PHYS, 0x2000u);
+	vm_offset_t tag_va = ml_io_map(CCCI_TAG_MEM_PHYS, CCCI_TAG_MAX_MEM);
 	if (tag_va == 0) {
 		redwood_keep("eccci: step2 tag_mem io_map failed");
 		return;
 	}
 
-	/* Dump first 256 B using strictly 32-bit volatile reads (Device-nGnRnE safe). */
-	for (unsigned row = 0; row < 8; row++) {
-		uint32_t off_r = row * 32u;
-		uint32_t a0 = ccci_rd(tag_va, off_r + 0);
-		uint32_t a1 = ccci_rd(tag_va, off_r + 4);
-		uint32_t a2 = ccci_rd(tag_va, off_r + 8);
-		uint32_t a3 = ccci_rd(tag_va, off_r + 12);
-		uint32_t a4 = ccci_rd(tag_va, off_r + 16);
-		uint32_t a5 = ccci_rd(tag_va, off_r + 20);
-		uint32_t a6 = ccci_rd(tag_va, off_r + 24);
-		uint32_t a7 = ccci_rd(tag_va, off_r + 28);
-		redwood_keep("eccci: tag+%#02x: %08x %08x %08x %08x %08x %08x %08x %08x",
-		    off_r, a0, a1, a2, a3, a4, a5, a6, a7);
-	}
-
-	/* Walk up to 24 LK tags using strictly 32-bit volatile reads. */
+	/* Walk MediaTek LK v2 tags (64-byte name + data_off + data_size + next_off)
+	 * using strictly 32-bit volatile reads (Device-nGnRnE safe). */
 	uint32_t off = 0;
 	unsigned found = 0;
-	while (off + sizeof(struct ccci_lk_tag_hdr) <= 0x2000u && found < 24) {
-		uint32_t h[4];
-		char nm[17];
-		uint32_t sz, rsv;
+	while (off + CCCI_TAG_HDR_SIZE <= CCCI_TAG_MAX_MEM && found < 64) {
+		char nm_full[65];
+		uint32_t d_off, d_sz, next_off;
 		bool printable = true;
 
-		h[0] = ccci_rd(tag_va, off + 0);
-		h[1] = ccci_rd(tag_va, off + 4);
-		h[2] = ccci_rd(tag_va, off + 8);
-		h[3] = ccci_rd(tag_va, off + 12);
-		memcpy(nm, h, 16);
-		nm[16] = '\0';
-		if (nm[0] == '\0' || (uint8_t)nm[0] < 0x20 || (uint8_t)nm[0] > 0x7e) {
+		for (uint32_t i = 0; i < 16; i++) {
+			uint32_t w = ccci_rd(tag_va, off + i * 4u);
+			memcpy(nm_full + i * 4u, &w, 4);
+		}
+		nm_full[64] = '\0';
+		if (nm_full[0] == '\0' || (uint8_t)nm_full[0] < 0x20 || (uint8_t)nm_full[0] > 0x7e) {
 			break;
 		}
-		for (int i = 0; i < 16 && nm[i] != '\0'; i++) {
-			if ((uint8_t)nm[i] < 0x20 || (uint8_t)nm[i] > 0x7e) {
+		for (int i = 0; i < 64 && nm_full[i] != '\0'; i++) {
+			if ((uint8_t)nm_full[i] < 0x20 || (uint8_t)nm_full[i] > 0x7e) {
 				printable = false;
 				break;
 			}
@@ -137,23 +123,29 @@ ccci_dump_tags(void)
 		if (!printable) {
 			break;
 		}
-		sz = ccci_rd(tag_va, off + 16);
-		rsv = ccci_rd(tag_va, off + 20);
-		if (sz > 0x1000u || off + sizeof(struct ccci_lk_tag_hdr) + sz > 0x2000u) {
-			redwood_keep("eccci: tag '%s' bad sz=%#x rsv=%#x", nm, sz, rsv);
+		d_off = ccci_rd(tag_va, off + 0x40u);
+		d_sz = ccci_rd(tag_va, off + 0x44u);
+		next_off = ccci_rd(tag_va, off + 0x48u);
+		if (d_off > CCCI_TAG_MAX_MEM || d_sz > CCCI_TAG_MAX_MEM ||
+		    d_off + d_sz > CCCI_TAG_MAX_MEM || (d_off & 3u) != 0) {
+			redwood_keep("eccci: tag '%s' bad doff=%#x sz=%#x next=%#x",
+			    nm_full, d_off, d_sz, next_off);
 			break;
 		}
-		uint32_t voff = off + (uint32_t)sizeof(struct ccci_lk_tag_hdr);
-		uint32_t v0 = sz >= 4 ? ccci_rd(tag_va, voff + 0) : 0;
-		uint32_t v1 = sz >= 8 ? ccci_rd(tag_va, voff + 4) : 0;
-		uint32_t v2 = sz >= 12 ? ccci_rd(tag_va, voff + 8) : 0;
-		uint32_t v3 = sz >= 16 ? ccci_rd(tag_va, voff + 12) : 0;
+		uint32_t v0 = d_sz >= 4 ? ccci_rd(tag_va, d_off + 0) : 0;
+		uint32_t v1 = d_sz >= 8 ? ccci_rd(tag_va, d_off + 4) : 0;
+		uint32_t v2 = d_sz >= 12 ? ccci_rd(tag_va, d_off + 8) : 0;
+		uint32_t v3 = d_sz >= 16 ? ccci_rd(tag_va, d_off + 12) : 0;
 		redwood_keep("eccci: tag[%u] '%s' sz=%u: %08x %08x %08x %08x",
-		    found, nm, sz, v0, v1, v2, v3);
-		off += (uint32_t)sizeof(struct ccci_lk_tag_hdr) + ((sz + 3u) & ~3u);
+		    found, nm_full, d_sz, v0, v1, v2, v3);
 		found++;
+		if (next_off == 0 || next_off <= off || next_off + CCCI_TAG_HDR_SIZE > CCCI_TAG_MAX_MEM ||
+		    (next_off & 3u) != 0) {
+			break;
+		}
+		off = next_off;
 	}
-	redwood_keep("eccci: step2 parsed %u tags (next off=%#x)", found, off);
+	redwood_keep("eccci: step2 parsed %u tags (last off=%#x)", found, off);
 	md1_tags_found = found;
 
 	/* Peek first words of mblock-20 (MD1 img/reserved) & mblock-19 (SMEM non-cache) */

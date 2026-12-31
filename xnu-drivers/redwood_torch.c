@@ -288,7 +288,13 @@ void redwood_torch_init(void);
 void
 redwood_torch_init(void)
 {
+	static bool torch_inited;
 	uint32_t step = 1, boot_lvl = 0;
+
+	if (torch_inited) {
+		return;
+	}
+	torch_inited = true;
 
 	(void)PE_parse_boot_argn("torch_step", &step, sizeof(step));
 	if (step == 0) {
