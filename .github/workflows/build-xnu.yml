@@ -163,6 +163,33 @@ jobs:
                               "\t{\n\t\tuint32_t __uh = usb_tap_head;\n\t\tusb_tap_buf[__uh & (USB_TAP_SIZE - 1u)] = c;\n\t\t__atomic_store_n(&usb_tap_head, __uh + 1u, __ATOMIC_RELEASE);\n\t}\n" + put_anchor, 1)
               lr_p.write_text(lr)
               print("Patched loader_return.c with usb_tap_buf ring")
+
+          # Patch iokit/bsddev/IOKitBSDInit.cpp so rd=md0 + begonia_root=1 mounts begonia0 (UFS LUN2 system.apfs)
+          io_p = x / "iokit/bsddev/IOKitBSDInit.cpp"
+          io_txt = io_p.read_text()
+          if "begonia_ufs_rootdev" not in io_txt:
+              io_anchor = "//\tNow check if we are trying to root on a memory device\n"
+              assert io_anchor in io_txt, "IOKitBSDInit.cpp anchor missing"
+              io_hook = (
+                  "\t/* RMX2001 / Begonia: read-only APFS file through verified physical extents on UFS LUN2. */\n"
+                  "\t{\n"
+                  "\t\tuint32_t begonia_root = 0;\n"
+                  "\t\tif (PE_parse_boot_argn(\"begonia_root\", &begonia_root, sizeof(begonia_root)) && begonia_root == 1) {\n"
+                  "\t\t\textern int begonia_ufs_rootdev(dev_t *dev);\n"
+                  "\t\t\tOSSafeReleaseNULL(matching);\n"
+                  "\t\t\tint error = begonia_ufs_rootdev(root);\n"
+                  "\t\t\tif (error) panic(\"BEGONIA/RMX2001 root unavailable: %d\", error);\n"
+                  "\t\t\tstrlcpy(rootName, \"begonia0\", rootNameSize);\n"
+                  "\t\t\t*oflags = 0;\n"
+                  "\t\t\tgoto iofrootx;\n"
+                  "\t\t}\n"
+                  "\t}\n\n"
+                  "//\n"
+              )
+              io_txt = io_txt.replace("//\n" + io_anchor, io_hook + io_anchor, 1)
+              assert "begonia_ufs_rootdev" in io_txt, "IOKitBSDInit.cpp replacement failed"
+              io_p.write_text(io_txt)
+              print("Patched IOKitBSDInit.cpp with begonia_root=1 -> begonia_ufs_rootdev")
           PY
 
       - name: Build XNU kernel
