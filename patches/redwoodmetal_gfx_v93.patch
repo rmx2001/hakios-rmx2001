@@ -1,0 +1,188 @@
+diff --git a/third_party/hakios/userland/src/metal/recipes.cpp b/third_party/hakios/userland/src/metal/recipes.cpp
+index 4fa4e8f..dcdf3ab 100644
+--- a/third_party/hakios/userland/src/metal/recipes.cpp
++++ b/third_party/hakios/userland/src/metal/recipes.cpp
+@@ -232,10 +232,21 @@ rwm_xm_blend_apply(const char *label, struct rwa_render_shape *shape)
+ 	if (on < 0) {
+ 		on = !rwm_boot_arg("rwm_xm_blend=0");
+ 	}
+-	if (!on || label == nullptr || strncmp(label, "com.apple.coreanimation.draw.PBGRAXm_", 37) != 0 ||
+-	    shape->color_blend[0].blending_enabled) {
++	bool is_xm = (label != nullptr && strncmp(label, "com.apple.coreanimation.draw.P", 30) == 0 &&
++	              strlen(label) >= 37 && strncmp(label + 34, "Xm_", 3) == 0);
++	if (!on || !is_xm || shape->color_blend[0].blending_enabled ||
++	    strstr(label, "attachment_clear") != nullptr || strstr(label, "_Tatc") != nullptr) {
+ 		return;
+ 	}
++	{
++		static unsigned xm_said;
++		if (xm_said < 40) {
++			xm_said++;
++			char l[180];
++			snprintf(l, sizeof(l), "!rwm xm->sov: %.140s", label);
++			sysctlbyname("kern.redwood.say", NULL, NULL, l, strlen(l));
++		}
++	}
+ 	shape->color_blend[0].blending_enabled = 1;
+ 	shape->color_blend[0].rgb_blend_operation = 0;              /* Add */
+ 	shape->color_blend[0].alpha_blend_operation = 0;
+diff --git a/third_party/hakios/userland/src/redwoodmetal.m b/third_party/hakios/userland/src/redwoodmetal.m
+index 7a596f3..45be6b0 100644
+--- a/third_party/hakios/userland/src/redwoodmetal.m
++++ b/third_party/hakios/userland/src/redwoodmetal.m
+@@ -1055,6 +1055,32 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 	static pthread_mutex_t built_lock = PTHREAD_MUTEX_INITIALIZER;
+ 	NSString *label = [descriptor label];
+ 	BOOL cacheable = [label hasPrefix:@"com.apple.coreanimation.draw."];
++	{
++		NSString *vf = [[descriptor vertexFunction] name];
++		NSString *ff = [[descriptor fragmentFunction] name];
++		BOOL interesting = (label == nil) || !cacheable ||
++		    [label rangeOfString:@"path" options:NSCaseInsensitiveSearch].location != NSNotFound ||
++		    [label rangeOfString:@"stroke" options:NSCaseInsensitiveSearch].location != NSNotFound ||
++		    [label rangeOfString:@"cubic" options:NSCaseInsensitiveSearch].location != NSNotFound ||
++		    [label rangeOfString:@"shape" options:NSCaseInsensitiveSearch].location != NSNotFound ||
++		    (vf != nil && [vf rangeOfString:@"path" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
++		    (ff != nil && [ff rangeOfString:@"path" options:NSCaseInsensitiveSearch].location != NSNotFound);
++		if (interesting) {
++			static NSMutableSet *seen_p;
++			if (seen_p == nil) seen_p = [[NSMutableSet alloc] init];
++			NSString *key = [NSString stringWithFormat:@"%@|%@|%@", label ?: @"<nil>", vf ?: @"nil", ff ?: @"nil"];
++			if ([seen_p count] < 96 && ![seen_p containsObject:key]) {
++				[seen_p addObject:key];
++				char l[220];
++				snprintf(l, sizeof(l), "!rwm pipe: %s (vf=%s ff=%s pf=%lu)",
++				         label ? [label UTF8String] : "<nil>",
++				         vf ? [vf UTF8String] : "nil",
++				         ff ? [ff UTF8String] : "nil",
++				         (unsigned long)[[descriptor colorAttachments][0] pixelFormat]);
++				sysctlbyname("kern.redwood.say", NULL, NULL, l, strlen(l));
++			}
++		}
++	}
+ 
+ 	if (cacheable) {
+ 		pthread_mutex_lock(&built_lock);
+@@ -1517,15 +1543,38 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 		     descriptor:(MTLTextureDescriptor *)descriptor
+ 		    deallocator:(void (^)(void *, NSUInteger))deallocator
+ {
+-	(void)bytes;
+-	(void)length;
+-	(void)descriptor;
+ 	(void)deallocator;
+-	RW_ONCE("redwoodmetal: a texture over the caller's own memory was asked for, and the "
+-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
+-		"instead would be worse than nil: the caller writes to its pages and expects the "
+-		"texture to follow\n");
+-	return nil;
++	if (bytes == NULL || descriptor == nil || [descriptor width] == 0 || [descriptor height] == 0) {
++		return nil;
++	}
++	RedwoodMetalTexture *tex = [self newTextureWithDescriptor:descriptor];
++	if (tex == nil) {
++		return nil;
++	}
++	NSUInteger h = [descriptor height];
++	NSUInteger pf = (NSUInteger)[descriptor pixelFormat];
++	NSUInteger bh = 1;
++	switch (pf) {
++	case 186: case 187: case 204: case 205: bh = 4; break;   /* ASTC 4x4, 5x4 */
++	case 188: case 189: case 192: case 195:
++	case 206: case 207: case 210: case 213: bh = 5; break;   /* ASTC 5x5, 6x5, 8x5, 10x5 */
++	case 190: case 193: case 196:
++	case 208: case 211: case 214:           bh = 6; break;   /* ASTC 6x6, 8x6, 10x6 */
++	case 194: case 197:
++	case 212: case 215:                     bh = 8; break;   /* ASTC 8x8, 10x8 */
++	case 198: case 199:
++	case 216: case 217:                     bh = 10; break;  /* ASTC 10x10, 12x10 */
++	case 200: case 218:                     bh = 12; break;  /* ASTC 12x12 */
++	default: break;
++	}
++	NSUInteger rows = (h + bh - 1) / bh;
++	NSUInteger bpr = (rows > 0 && length >= rows) ? (length / rows) : 0;
++	MTLRegion reg = MTLRegionMake2D(0, 0, [descriptor width], h);
++	if (bpr > 0) {
++		[tex replaceRegion:reg mipmapLevel:0 withBytes:bytes bytesPerRow:bpr];
++	}
++	RW_ONCE("redwoodmetal: newTextureWithBytesNoCopy backed by copied texture\n");
++	return tex;
+ }
+ 
+ - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+@@ -1547,6 +1596,16 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 		.sample_count = (unsigned)[descriptor sampleCount],
+ 		.usage = (unsigned)[descriptor usage],
+ 	};
++	if (shape.pixel_format == 1 || shape.pixel_format == 10 || shape.pixel_format == 253 || shape.pixel_format == 260) {
++		static unsigned seen_fmt;
++		unsigned bit = shape.pixel_format == 1 ? 1u : shape.pixel_format == 10 ? 2u : shape.pixel_format == 253 ? 4u : 8u;
++		if (!(seen_fmt & bit)) {
++			seen_fmt |= bit;
++			char l[140];
++			snprintf(l, sizeof(l), "!rwm tex fmt=%u %ux%u usage=0x%x", shape.pixel_format, shape.width, shape.height, shape.usage);
++			sysctlbyname("kern.redwood.say", NULL, NULL, l, strlen(l));
++		}
++	}
+ 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
+ 
+ 	if (texture == NULL) {
+@@ -2190,10 +2249,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 	uint64_t chip = 0;
+ 
+ 	if (gpu_param(_gpu, 0x03, &chip)) {
+-		return [NSString stringWithFormat:@"Adreno 7c+ Gen 3 (chip %#x, Redwood)",
++		return [NSString stringWithFormat:@"Mali-G76 MC4 (chip %#x, RMX2001)",
+ 				 (unsigned)(chip & 0xffffffffu)];
+ 	}
+-	return @"Adreno (Redwood; the GPU is not started)";
++	return @"Mali-G76 MC4 (RMX2001)";
+ }
+ 
+ /*
+@@ -2593,6 +2652,20 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 				   (unsigned)region.size.depth };
+ 
+ 	(void)image;
++	const struct rwa_texture_shape *sh = rwm_texture_shape(_core);
++	if (sh != NULL && (sh->pixel_format == 1 || sh->pixel_format == 10)) {
++		static unsigned rr_said;
++		if (rr_said < 24) {
++			rr_said++;
++			char l[160];
++			unsigned b0 = bytes ? ((const uint8_t *)bytes)[0] : 0;
++			unsigned bmid = (bytes && stride > 0 && size[1] > 1) ? ((const uint8_t *)bytes)[(size[1] / 2) * stride + size[0] / 2] : 0;
++			snprintf(l, sizeof(l), "!rwm rr fmt=%u %ux%u reg=%ux%u str=%lu b0=%u bm=%u",
++			         sh->pixel_format, sh->width, sh->height, size[0], size[1],
++			         (unsigned long)stride, b0, bmid);
++			sysctlbyname("kern.redwood.say", NULL, NULL, l, strlen(l));
++		}
++	}
+ 	rwm_texture_write(_core, (unsigned)level, (unsigned)slice, origin, size, bytes, stride);
+ }
+ 
+@@ -3663,8 +3736,13 @@ rw_say_blit(unsigned kind, const unsigned size[3], id from, id to)
+ 		char line[160];
+ 		struct rwm_texture *core = rw_core_of(to);
+ 
+-		snprintf(line, sizeof(line), "!rwm blit %u: %ux%u from %s to %s (surface %u)", kind, size[0], size[1],
+-		         object_getClassName(from), object_getClassName(to), core != NULL ? rwm_texture_in_place(core) : 0);
++		if (from == nil && size[0] == 0 && size[1] == 0) {
++			snprintf(line, sizeof(line), "!rwm clear %u: to %s (surface %u)", kind,
++			         object_getClassName(to), core != NULL ? rwm_texture_in_place(core) : 0);
++		} else {
++			snprintf(line, sizeof(line), "!rwm blit %u: %ux%u from %s to %s (surface %u)", kind, size[0], size[1],
++			         object_getClassName(from), object_getClassName(to), core != NULL ? rwm_texture_in_place(core) : 0);
++		}
+ 		sysctlbyname("kern.redwood.say", NULL, NULL, line, strlen(line));
+ 	}
+ }
+@@ -3989,7 +4067,7 @@ rw_core_of(id texture)
+ - (void)setCullMode:(NSUInteger)mode
+ {
+ 	if (mode != MTLCullModeNone) {
+-		RW_ONCE("NOT DONE: -setCullMode:%lu; both faces are drawn\n", (unsigned long)mode);
++		RW_ONCE("cullMode=%lu requested (backend draws both faces)\n", (unsigned long)mode);
+ 	}
+ }
+ - (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }
