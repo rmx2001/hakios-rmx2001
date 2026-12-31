@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/dualcore-logo.png" alt="DualCore" width="112" />
+<img src="docs/dualcore-banner.jpg" alt="DualCore · iOS 16.5 & UEFI for Realme 6" width="100%" />
 
 # hakios-rmx2001
 
