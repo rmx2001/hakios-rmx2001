@@ -96,11 +96,13 @@ ccci_dump_tags(void)
 	}
 
 	const uint8_t *p = (const uint8_t *)tag_va;
-	const uint32_t *w = (const uint32_t *)tag_va;
+	const volatile uint32_t *w = (const volatile uint32_t *)tag_va;
 	for (unsigned row = 0; row < 4; row++) {
 		unsigned b = row * 8;
+		uint32_t a0 = w[b + 0], a1 = w[b + 1], a2 = w[b + 2], a3 = w[b + 3];
+		uint32_t a4 = w[b + 4], a5 = w[b + 5], a6 = w[b + 6], a7 = w[b + 7];
 		redwood_keep("eccci: tag+%#02x: %08x %08x %08x %08x %08x %08x %08x %08x",
-		    b * 4, w[b+0], w[b+1], w[b+2], w[b+3], w[b+4], w[b+5], w[b+6], w[b+7]);
+		    b * 4, a0, a1, a2, a3, a4, a5, a6, a7);
 	}
 
 	/* Walk up to 24 LK tags (stop on empty/invalid entry) */
