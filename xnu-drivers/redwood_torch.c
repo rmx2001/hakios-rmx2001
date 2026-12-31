@@ -273,6 +273,16 @@ SYSCTL_PROC(_kern_redwood, OID_AUTO, torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 SYSCTL_PROC(_kern_redwood, OID_AUTO, mt6360_id, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
     NULL, 0, sysctl_mt6360_id, "A", "MT6360 PMU DEV_INFO and FLED status");
 
+void redwood_torch_quiesce(void);
+
+void
+redwood_torch_quiesce(void)
+{
+	if (torch_present && torch_level != 0) {
+		(void)torch_apply(0);
+	}
+}
+
 void redwood_torch_init(void);
 
 void
